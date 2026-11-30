@@ -1,14 +1,15 @@
 # Silnik stacji (WM_WS_E) – symuluje zawór i przepływomierz. Dwa kanały: gniazdo do
 # swojego monitora (odpowiada na IDENTIFY i HEALTH) oraz Kafka (czyta komendy
-# START/STOP/BLOCK/ACTIVATE z wm.ws.commands, wysyła TELEMETRY co 1 s i FINISHED do
-# wm.ws.events). Menu z klawiatury: w (poproś o podlewanie), s (stop), f (awaria).
+# START/STOP/BLOCK/ACTIVATE z partycji swojego regionu w wm.ws.commands, wysyła
+# TELEMETRY co 1 s i FINISHED do wm.ws.events). Menu z klawiatury: w (poproś
+# o podlewanie), s (stop), f (awaria).
 import argparse
 import random
 import socket
 import threading
 import time
 
-from confluent_kafka import Consumer, Producer
+from confluent_kafka import Consumer, KafkaException, Producer
 
 from wm_common import kafka_msgs as km
 from wm_common.cli import host_port
@@ -17,7 +18,8 @@ from wm_common.messages import Message, OpCode, recv, send
 
 # Wspólny stan wątków silnika. threading.Event to bezpieczna wątkowo flaga
 # (set/clear/is_set/wait): fault = awaria z menu "f", stop_watering = przerwij podlewanie,
-# out_of_service = zablokowany przez Central (BLOCK, aż do ACTIVATE).
+# out_of_service = zablokowany przez Central (BLOCK, aż do ACTIVATE), listening = wątek
+# Kafki czyta już partycję naszego regionu.
 # ws_id, lokalizację i region ustawia monitor wiadomością IDENTIFY.
 class EngineState:
     """Everything the engine's threads share."""
@@ -29,17 +31,19 @@ class EngineState:
         self.fault = threading.Event()  # menu "f": simulated fault (answer KO)
         self.stop_watering = threading.Event()  # menu "s": end the irrigation now
         self.out_of_service = threading.Event()  # Central's BLOCK (until ACTIVATE)
+        self.listening = threading.Event()  # our region's Kafka partition is assigned
 
 
 RETRY_DELAY = 3.0  # seconds between attempts to reach the monitor
+LISTEN_TIMEOUT = 2.0  # max wait for Kafka before answering IDENTIFY (monitor waits 3 s)
 
 MENU = ("[WM_WS_E] menu: w <operator_id> <seconds> = water (e.g. w OP1 30), "
         "s = stop watering, f = toggle simulated fault")
 
 
-# Menu "w OP1 30": silnik prosi Central o podlewanie dokładnie tak jak FO
-# (IRRIGATION_REQUEST w wm.requests, z regionem stacji – operator musi być z tego regionu).
-# Jeśli Central się zgodzi, przyśle zwykły START.
+# Menu "w OP1 30": silnik prosi Central o podlewanie jak FO (IRRIGATION_REQUEST, ale
+# w wm.ws.events, z regionem stacji – operator musi być z tego regionu). Werdykt
+# (REQUEST_STATUS) przyjdzie w wm.ws.commands; jeśli zgoda, przyjdzie też zwykły START.
 def request_watering(producer: Producer, me: EngineState, words: list[str]) -> None:
     """Menu "w OP1 30": ask Central for an irrigation, exactly like the FO app does.
     Central checks it and, if authorized, sends us a normal START."""
@@ -49,11 +53,11 @@ def request_watering(producer: Producer, me: EngineState, words: list[str]) -> N
     except ValueError:
         print("[WM_WS_E] usage: w <operator_id> <seconds>")
         return
-    if me.ws_id is None:
+    if me.ws_id is None or me.region is None:
         print("[WM_WS_E] not identified by the monitor yet, try again in a moment")
         return
     request_id = km.new_request_id()
-    km.publish(producer, km.REQUESTS, me.ws_id, km.MsgType.IRRIGATION_REQUEST,
+    km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.IRRIGATION_REQUEST,
                request_id=request_id, operator_id=operator_id,
                ws_id=me.ws_id, duration=duration, region=me.region)
     print(f"[WM_WS_E] request {request_id} sent to Central: {duration} s for {operator_id}")
@@ -95,6 +99,8 @@ def water(producer: Producer, msg: dict, me: EngineState) -> None:
     reading every second, until the time limit, a stop, a fault or a block."""
     ws_id, rid, duration = msg["ws_id"], msg["request_id"], msg["duration"]
     op = msg["operator_id"]  # in every event, so a restarted FO can recognise its own
+    region = me.region  # START only reaches us after IDENTIFY, so it is known
+    assert region is not None
     print(f"[WM_WS_E] VALVE OPEN: request {rid} by {op}, {duration} s")
     me.stop_watering.clear()  # forget an "s" pressed while we weren't watering
     volume, elapsed = 0.0, 0
@@ -107,7 +113,7 @@ def water(producer: Producer, msg: dict, me: EngineState) -> None:
         elapsed += 1
         flow = round(random.uniform(18, 22), 1)  # L/min, a slightly noisy sensor
         volume += flow / 60  # litres that flowed during this one second
-        km.publish(producer, km.WS_EVENTS, ws_id, km.MsgType.TELEMETRY,
+        km.publish(producer, km.WS_EVENTS, region, ws_id, km.MsgType.TELEMETRY,
                    ws_id=ws_id, request_id=rid, operator_id=op, flow=flow,
                    volume=round(volume, 2), elapsed=elapsed)
         print(f"[WM_WS_E] {flow} L/min, {volume:.2f} L ({elapsed}/{duration} s)")
@@ -120,7 +126,7 @@ def water(producer: Producer, msg: dict, me: EngineState) -> None:
         reason = km.EndReason.STOPPED
     else:
         reason = km.EndReason.TIME_LIMIT
-    km.publish(producer, km.WS_EVENTS, ws_id, km.MsgType.FINISHED,
+    km.publish(producer, km.WS_EVENTS, region, ws_id, km.MsgType.FINISHED,
                ws_id=ws_id, request_id=rid, operator_id=op, volume=round(volume, 2),
                duration=elapsed, reason=reason)
     print(f"[WM_WS_E] VALVE CLOSED ({reason}): {volume:.2f} L in {elapsed} s")
@@ -128,7 +134,7 @@ def water(producer: Producer, msg: dict, me: EngineState) -> None:
 
 # Reakcja na jedną wiadomość Kafki dla naszej stacji: START -> nowy wątek water(),
 # STOP -> stop_watering, BLOCK -> out_of_service + stop, ACTIVATE -> koniec blokady,
-# REQUEST_STATUS -> wypisuje werdykt Central dla prośby o naszą stację.
+# REQUEST_STATUS -> wypisuje werdykt Central dla prośby z naszego menu "w".
 def handle_command(msg: dict, producer: Producer, me: EngineState) -> None:
     if msg["type"] == km.MsgType.START:
         # water in a separate thread, so we keep reading commands meanwhile
@@ -143,7 +149,7 @@ def handle_command(msg: dict, producer: Producer, me: EngineState) -> None:
     elif msg["type"] == km.MsgType.ACTIVATE:
         me.out_of_service.clear()
         print("[WM_WS_E] activated by Central: back in service")
-    elif msg["type"] == km.MsgType.REQUEST_STATUS:  # Central's answers about our station
+    elif msg["type"] == km.MsgType.REQUEST_STATUS:  # Central's answer to our menu "w"
         reason = f" ({msg['reason']})" if msg["reason"] else ""
         print(f"[WM_WS_E] request {msg['request_id']} by {msg['operator_id']}: "
               f"{msg['status']}{reason}")
@@ -151,16 +157,28 @@ def handle_command(msg: dict, producer: Producer, me: EngineState) -> None:
         print(f"[WM_WS_E] command {msg['type']} not implemented yet")
 
 
-# Wątek Kafki: czyta wm.ws.commands i wm.fo.notifications, zostawia tylko wiadomości
-# z naszym ws_id (dopóki monitor nas nie zidentyfikuje – żadnych) i przekazuje je do
-# handle_command. Kończy się, gdy run() ustawi zdarzenie `stop`.
+# Wątek Kafki – JEDYNY, który dotyka konsumenta. Gdy monitor poda region (IDENTIFY),
+# przypisuje sobie partycję tego regionu w wm.ws.commands (assign_region) i ustawia
+# `listening`. Potem czyta komendy, zostawia tylko te z naszym ws_id (partycja ma
+# cały region) i przekazuje je do handle_command. Kończy się, gdy run() ustawi `stop`.
 def command_loop(consumer: Consumer, producer: Producer, me: EngineState,
                  stop: threading.Event) -> None:
     """Runs in its own thread: read commands and request answers, keep only ours.
     This thread owns the consumer, so it is also the one that closes it."""
+    assigned = None  # the region whose partition we read
     try:
         while not stop.is_set():
-            msg = km.poll(consumer)
+            if me.region is not None and me.region != assigned:
+                try:
+                    km.assign_region(consumer, [km.WS_COMMANDS], me.region)
+                except KafkaException as e:
+                    print(f"[WM_WS_E] Kafka not reachable ({e}), retrying in {RETRY_DELAY:.0f} s")
+                    time.sleep(RETRY_DELAY)
+                    continue
+                assigned = me.region
+                me.listening.set()
+                print(f"[WM_WS_E] listening on {km.WS_COMMANDS}, partition of {assigned}")
+            msg = km.poll(consumer, 0.5)
             if msg is None or me.ws_id is None or msg.get("ws_id") != me.ws_id:
                 continue  # nothing, not identified yet, or another station's command
             try:
@@ -171,7 +189,9 @@ def command_loop(consumer: Consumer, producer: Producer, me: EngineState,
         consumer.close()
 
 
-# Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id, lokalizację i region, odpowiada OK;
+# Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id, lokalizację i region, czeka
+# (max 2 s), aż wątek Kafki zacznie czytać partycję regionu, i odpowiada OK – dzięki
+# temu monitor zgłosi nas jako zdrowych dopiero, gdy START na pewno do nas dotrze;
 # HEALTH -> OK albo KO (gdy jest awaria); KO od monitora = odmowa (inny silnik jest już
 # podłączony) -> ConnectionError i ponowna próba za 3 s. Działa, aż monitor się rozłączy.
 def monitor_loop(sock: socket.socket, me: EngineState) -> None:
@@ -179,8 +199,13 @@ def monitor_loop(sock: socket.socket, me: EngineState) -> None:
     while True:
         msg = recv(sock)
         if msg.op == OpCode.IDENTIFY:
-            me.ws_id, me.location, me.region = msg.fields
+            ws_id, location, region = msg.fields
+            if region != me.region:
+                me.listening.clear()  # a new region: the Kafka thread must switch partition
+            me.ws_id, me.location, me.region = ws_id, location, region
             print(f"[WM_WS_E] I am station {me.ws_id} ({me.location}, region {me.region})")
+            if not me.listening.wait(LISTEN_TIMEOUT):
+                print("[WM_WS_E] not listening on Kafka yet, Central's commands may be missed")
             send(sock, Message(OpCode.OK))
         elif msg.op == OpCode.HEALTH:
             send(sock, Message(OpCode.KO if me.fault.is_set() else OpCode.OK))
@@ -191,7 +216,7 @@ def monitor_loop(sock: socket.socket, me: EngineState) -> None:
 
 
 # Start silnika: argumenty (broker, adres monitora), producent, wątek klawiatury,
-# konsument Kafki i jego wątek (najpierw Kafka, żeby START nie przepadł), potem w pętli
+# konsument Kafki (bez partycji – tę wybierze po IDENTIFY) i jego wątek, potem w pętli
 # łączenie z monitorem. Po utracie monitora zamyka zawór (stop_watering) i co 3 s
 # próbuje połączyć się ponownie.
 def run() -> None:
@@ -204,17 +229,13 @@ def run() -> None:
     producer = km.make_producer(args.broker)
     threading.Thread(target=keyboard_loop, args=(me, producer), daemon=True).start()
 
-    # Kafka first: by the time the monitor reports us healthy (and Central can send
-    # START), our consumer is already listening.
+    # The consumer reads nothing yet: our region (= partition) comes with IDENTIFY
     stop = threading.Event()  # tells the Kafka thread to finish
-    consumer = km.make_consumer(
-        args.broker, "engine", [km.WS_COMMANDS, km.FO_NOTIFICATIONS]
-    )
+    consumer = km.new_consumer(args.broker, "engine")
     kafka_thread = threading.Thread(
         target=command_loop, args=(consumer, producer, me, stop), daemon=True
     )
     kafka_thread.start()
-    print(f"[WM_WS_E] listening on Kafka topics {km.WS_COMMANDS}, {km.FO_NOTIFICATIONS}")
 
     try:
         while True:  # reconnect forever: the monitor may restart

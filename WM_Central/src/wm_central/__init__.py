@@ -15,7 +15,8 @@ from wm_common.cli import host_port
 # Start Central: 1) argumenty (albo zmienne środowiskowe WM_SOCKET_PORT, WM_KAFKA,
 # PORT – tak konfiguruje kontener AWS ECS), 2) baza – wypełniana przykładami (seed),
 # jeśli jest pusta, 3) wspólna tabela stacji StationTable (wszystkie DISCONNECTED),
-# 4) jeden producent Kafki dla całego programu, 5) 4 wątki w tle:
+# 4) tematy Kafki z partycjami dla regionów (czeka na Kafkę) i jeden producent dla
+# całego programu, 5) 4 wątki w tle:
 # kafka_handler.consume (prośby + telemetria), kafka_handler.broadcast_stations (lista
 # stacji co 2 s), admin.console (komendy z klawiatury), dashboard.serve (strona WWW).
 # Wątek główny obsługuje serwer gniazd dla monitorów (server.serve).
@@ -50,6 +51,8 @@ def run() -> None:
     print(f"[WM_Central] database {db.DB_PATH} loaded")
     table.print_table()
 
+    # Topics with one partition per region must exist before anything is published
+    kafka_handler.wait_for_topics(args.broker)
     # One producer for the whole of Central (confluent-kafka producers are thread-safe)
     producer = km.make_producer(args.broker)
 

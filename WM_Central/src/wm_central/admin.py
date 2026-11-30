@@ -18,7 +18,7 @@ HELP = (
 
 
 # Komenda "start": Central nie uruchamia stacji bezpośrednio – publikuje zwykłą prośbę
-# IRRIGATION_REQUEST w wm.requests (tak jak FO), z regionem tej stacji. Odbiera ją jego
+# IRRIGATION_REQUEST w wm.fo.requests (tak jak FO), z regionem tej stacji. Odbiera ją jego
 # własny wątek kafka_handler.consume i sprawdza jak każdą inną (stacja musi być AVAILABLE).
 def start(table: StationTable, producer: Producer, ws_id: str, duration: int) -> str:
     """Behave exactly like an operator: send a normal IRRIGATION_REQUEST, which our own
@@ -27,7 +27,7 @@ def start(table: StationTable, producer: Producer, ws_id: str, duration: int) ->
     if region is None:
         return f"{ws_id}: can't start (unknown station)"
     request_id = km.new_request_id()
-    km.publish(producer, km.REQUESTS, ws_id, km.MsgType.IRRIGATION_REQUEST,
+    km.publish(producer, km.FO_REQUESTS, region, ADMIN_OPERATOR, km.MsgType.IRRIGATION_REQUEST,
                request_id=request_id, operator_id=ADMIN_OPERATOR,
                ws_id=ws_id, duration=duration, region=region)
     return f"{ws_id}: irrigation request {request_id} sent"
@@ -40,7 +40,9 @@ def block(table: StationTable, producer: Producer, ws_id: str) -> str:
     """OUT_OF_SERVICE: ends any irrigation in progress (the engine gets BLOCK)."""
     if reason := table.block(ws_id):
         return f"{ws_id}: can't block ({reason})"
-    km.publish(producer, km.WS_COMMANDS, ws_id, km.MsgType.BLOCK, ws_id=ws_id)
+    region = table.region_of(ws_id)
+    assert region is not None  # block() succeeded, so the station exists
+    km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.BLOCK, ws_id=ws_id)
     return f"{ws_id}: blocked"
 
 
@@ -49,7 +51,9 @@ def block(table: StationTable, producer: Producer, ws_id: str) -> str:
 def activate(table: StationTable, producer: Producer, ws_id: str) -> str:
     if reason := table.activate(ws_id):
         return f"{ws_id}: can't activate ({reason})"
-    km.publish(producer, km.WS_COMMANDS, ws_id, km.MsgType.ACTIVATE, ws_id=ws_id)
+    region = table.region_of(ws_id)
+    assert region is not None  # activate() succeeded, so the station exists
+    km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.ACTIVATE, ws_id=ws_id)
     return f"{ws_id}: activated"
 
 

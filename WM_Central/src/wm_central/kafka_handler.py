@@ -1,7 +1,9 @@
-# Strona Kafki w Central. Wątek consume() czyta wm.requests (prośby od FO, silników
-# i admina) oraz wm.ws.events (TELEMETRY i FINISHED od silników). Na prośby odpowiada
-# w wm.fo.notifications (REQUEST_STATUS) i wysyła START do silnika w wm.ws.commands.
-# Drugi wątek, broadcast_stations(), co 2 s rozsyła listę stacji.
+# Strona Kafki w Central. Wątek consume() czyta wm.fo.requests (prośby od FO i admina)
+# oraz wm.ws.events (TELEMETRY, FINISHED i prośby z menu silników). Na prośby odpowiada
+# REQUEST_STATUS tam, skąd przyszły (FO -> wm.fo.notifications, silnik -> wm.ws.commands),
+# wysyła START do silnika w wm.ws.commands, a TELEMETRY i FINISHED przekazuje operatorowi
+# (FO nie czyta tematów stacji). Drugi wątek, broadcast_stations(), co 2 s rozsyła listę
+# stacji. Każda wiadomość idzie do partycji swojego regionu.
 """CENTRAL's Kafka side: answers irrigation requests and follows station telemetry."""
 
 import sqlite3
@@ -13,6 +15,7 @@ from confluent_kafka import Consumer, KafkaException, Producer
 from wm_central import admin, db
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
+from wm_common.regions import REGIONS
 
 RETRY_DELAY = 3.0  # seconds between attempts to reach Kafka
 
@@ -32,19 +35,27 @@ def remember(msg: dict, verdict: str) -> None:
     })
 
 
-# Wysyła REQUEST_STATUS (RECEIVED/AUTHORIZED/DENIED) do wm.fo.notifications.
-# Czyta to FO, który wysłał prośbę (wait_for_verdict), oraz silnik tej stacji
-# (handle_command wypisuje werdykt, np. dla prośby z menu "w").
-def notify(producer: Producer, msg: dict, status: km.Status, reason: str = "") -> None:
-    """Send a REQUEST_STATUS about request `msg` to its operator."""
+# Wysyła REQUEST_STATUS (RECEIVED/AUTHORIZED/DENIED) temu, kto prosił: prośba z menu
+# silnika (przyszła z wm.ws.events) -> odpowiedź w wm.ws.commands dla tej stacji;
+# prośba FO albo admina -> wm.fo.notifications dla operatora. Partycja = region prośby
+# (region operatora albo stacji, z której prosi).
+def notify(producer: Producer, msg: dict, origin: str, status: km.Status,
+           reason: str = "") -> None:
+    """Send a REQUEST_STATUS about request `msg` back to whoever asked."""
+    if origin == km.WS_EVENTS:  # asked at the station itself (engine menu "w")
+        topic, key = km.WS_COMMANDS, msg["ws_id"]
+    else:
+        topic, key = km.FO_NOTIFICATIONS, msg["operator_id"]
     km.publish(
         producer,
-        km.FO_NOTIFICATIONS,
-        msg["operator_id"],
+        topic,
+        msg["region"],
+        key,
         km.MsgType.REQUEST_STATUS,
         request_id=msg["request_id"],
         operator_id=msg["operator_id"],
         ws_id=msg["ws_id"],
+        region=msg["region"],
         status=status,
         reason=reason,
     )
@@ -72,16 +83,18 @@ def check_request(msg: dict, db_conn: sqlite3.Connection) -> str | None:
 # Pełna obsługa IRRIGATION_REQUEST: 1) RECEIVED do operatora, 2) check_request,
 # 3) table.reserve (stacja z regionu prośby, AVAILABLE; staje się WATERING), 4) przy odmowie
 # DENIED z powodem, przy zgodzie START do silnika (wm.ws.commands) i AUTHORIZED
-# do operatora. Wynik trafia też na dashboard (remember).
+# do proszącego. Wynik trafia też na dashboard (remember). `origin` = temat, z którego
+# przyszła prośba (decyduje, gdzie idą odpowiedzi).
 def handle_request(
-    msg: dict, table: StationTable, db_conn: sqlite3.Connection, producer: Producer
+    msg: dict, origin: str, table: StationTable, db_conn: sqlite3.Connection,
+    producer: Producer
 ) -> None:
     rid = msg["request_id"]
     print(
         f"[WM_Central] request {rid}: operator {msg['operator_id']} "
         f"({msg['region']}) wants {msg['ws_id']} for {msg['duration']} s"
     )
-    notify(producer, msg, km.Status.RECEIVED)
+    notify(producer, msg, origin, km.Status.RECEIVED)
 
     # reserve() runs only if the other checks passed ("or" stops at the first reason)
     reason = check_request(msg, db_conn) or table.reserve(
@@ -89,14 +102,15 @@ def handle_request(
     )
     if reason:
         print(f"[WM_Central] request {rid} DENIED: {reason}")
-        notify(producer, msg, km.Status.DENIED, reason)
+        notify(producer, msg, origin, km.Status.DENIED, reason)
         remember(msg, f"DENIED: {reason}")
         return
 
-    # the station is reserved: tell its engine to start
+    # the station is reserved (so it is in msg["region"]): tell its engine to start
     km.publish(
         producer,
         km.WS_COMMANDS,
+        msg["region"],
         msg["ws_id"],
         km.MsgType.START,
         ws_id=msg["ws_id"],
@@ -105,42 +119,73 @@ def handle_request(
         duration=msg["duration"],
     )
     print(f"[WM_Central] request {rid} AUTHORIZED, START sent to {msg['ws_id']}")
-    notify(producer, msg, km.Status.AUTHORIZED)
+    notify(producer, msg, origin, km.Status.AUTHORIZED)
     remember(msg, "AUTHORIZED")
 
 
+# Przekazuje wiadomość stacji (TELEMETRY albo FINISHED) bez zmian operatorowi, który
+# zlecił podlewanie: wm.fo.notifications, partycja regionu stacji. FO nie czyta
+# wm.ws.events (w Release 2 te wiadomości będą zaszyfrowane kluczem stacji).
+def relay_to_operator(msg: dict, table: StationTable, producer: Producer) -> None:
+    region = table.region_of(msg["ws_id"])
+    if region is None:
+        return
+    fields = {k: v for k, v in msg.items() if k != "type"}
+    km.publish(producer, km.FO_NOTIFICATIONS, region, msg["operator_id"], msg["type"],
+               **fields)
+
+
 # TELEMETRY od silnika (co 1 s podczas podlewania): zapisuje przepływ i objętość
-# w tabeli (widać je na dashboardzie) i wypisuje je w terminalu.
-def handle_telemetry(msg: dict, table: StationTable) -> None:
+# w tabeli (widać je na dashboardzie), wypisuje je w terminalu i przekazuje operatorowi.
+def handle_telemetry(msg: dict, table: StationTable, producer: Producer) -> None:
     if table.set_telemetry(msg["ws_id"], msg["request_id"], msg["flow"], msg["volume"]):
         print(
             f"[WM_Central] {msg['ws_id']} watering: {msg['flow']} L/min, "
             f"{msg['volume']} L ({msg['elapsed']} s)"
         )
+        relay_to_operator(msg, table, producer)
 
 
-# FINISHED od silnika: zwalnia stację w tabeli (AVAILABLE, albo LEAK przy powodzie LEAK).
-def handle_finished(msg: dict, table: StationTable) -> None:
+# FINISHED od silnika: zwalnia stację w tabeli (AVAILABLE, albo LEAK przy powodzie LEAK)
+# i przekazuje podsumowanie operatorowi.
+def handle_finished(msg: dict, table: StationTable, producer: Producer) -> None:
     leaked = msg["reason"] == km.EndReason.LEAK
     if table.finish(msg["ws_id"], msg["request_id"], leaked):
         print(
             f"[WM_Central] {msg['ws_id']} finished request {msg['request_id']} "
             f"({msg['reason']}): {msg['volume']} L in {msg['duration']} s"
         )
+        relay_to_operator(msg, table, producer)
 
 
 BROADCAST_INTERVAL = 2.0  # seconds between station lists sent to the operators
 
 
-# Wątek: co 2 s publikuje STATIONS (table.snapshot()) w wm.fo.notifications.
+# Wątek: co 2 s publikuje STATIONS (table.snapshot()) w wm.fo.notifications – do
+# KAŻDEJ partycji, bo operator czyta tylko swoją, a ma widzieć wszystkie stacje.
 # FO pokazuje z tego listę stacji (przy starcie i po komendzie "list").
 def broadcast_stations(table: StationTable, producer: Producer) -> None:
     """Runs in its own thread: tell every operator the state of every station,
     so they can see which ones are available (PDF step 10)."""
     while True:
-        km.publish(producer, km.FO_NOTIFICATIONS, "stations", km.MsgType.STATIONS,
-                   stations=table.snapshot())
+        stations = table.snapshot()
+        for region in REGIONS:
+            km.publish(producer, km.FO_NOTIFICATIONS, region, "stations",
+                       km.MsgType.STATIONS, stations=stations)
         time.sleep(BROADCAST_INTERVAL)
+
+
+# Zakłada tematy (z partycjami dla regionów) i ponawia co 3 s, dopóki Kafka nie odpowie.
+# Wołana na starcie Central, ZANIM ruszą wątki publikujące: wysłanie do partycji,
+# której jeszcze nie ma, skończyłoby się cichą utratą wiadomości.
+def wait_for_topics(broker: tuple[str, int]) -> None:
+    while True:
+        try:
+            km.ensure_topics(broker)
+            return
+        except KafkaException as e:
+            print(f"[WM_Central] Kafka not reachable ({e}), retrying in {RETRY_DELAY:.0f} s")
+            time.sleep(RETRY_DELAY)
 
 
 # Tworzy konsumenta Kafki dla Central i ponawia co 3 s, dopóki Kafka nie odpowie
@@ -151,33 +196,35 @@ def connect_consumer(broker: tuple[str, int]) -> Consumer:
     Central would keep running deaf to every request."""
     while True:
         try:
-            return km.make_consumer(broker, "central", [km.REQUESTS, km.WS_EVENTS])
+            return km.make_consumer(broker, "central", [km.FO_REQUESTS, km.WS_EVENTS])
         except (ConnectionError, KafkaException) as e:
             print(f"[WM_Central] Kafka not reachable ({e}), retrying in {RETRY_DELAY:.0f} s")
             time.sleep(RETRY_DELAY)
 
 
-# Wątek: w nieskończonej pętli km.poll() i rozdział wiadomości po typie na
+# Wątek: w nieskończonej pętli km.poll_with_topic() i rozdział wiadomości po typie na
 # handle_request / handle_telemetry / handle_finished. Ma własne połączenie z bazą.
-# Brak pola w wiadomości (KeyError) nie zabija pętli – wiadomość jest pomijana.
+# Brak pola (KeyError) albo zły region (ValueError) nie zabija pętli – wiadomość
+# jest pomijana.
 def consume(broker: tuple[str, int], table: StationTable, producer: Producer) -> None:
     """Runs in its own thread: read requests and station events forever."""
     db_conn = db.connect()  # this thread's own DB connection
     consumer = connect_consumer(broker)
-    print(f"[WM_Central] listening on Kafka topics {km.REQUESTS}, {km.WS_EVENTS}")
+    print(f"[WM_Central] listening on Kafka topics {km.FO_REQUESTS}, {km.WS_EVENTS}")
     try:
         while True:
-            msg = km.poll(consumer)
-            if msg is None:
+            received = km.poll_with_topic(consumer)
+            if received is None:
                 continue
+            topic, msg = received
             try:
                 if msg["type"] == km.MsgType.IRRIGATION_REQUEST:
-                    handle_request(msg, table, db_conn, producer)
+                    handle_request(msg, topic, table, db_conn, producer)
                 elif msg["type"] == km.MsgType.TELEMETRY:
-                    handle_telemetry(msg, table)
+                    handle_telemetry(msg, table, producer)
                 elif msg["type"] == km.MsgType.FINISHED:
-                    handle_finished(msg, table)
-            except KeyError as e:  # a field our handlers need is missing
+                    handle_finished(msg, table, producer)
+            except (KeyError, ValueError) as e:  # a missing field, or an unknown region
                 print(f"[WM_Central] ignoring incomplete message ({e!r})")
     finally:
         consumer.close()

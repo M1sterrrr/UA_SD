@@ -34,7 +34,8 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_NUM_PARTITIONS: 1
+      # one partition per region (NORTE, CENTRO, SUR); our apps also create them themselves
+      KAFKA_NUM_PARTITIONS: 3
     # "Started" is not "ready": the JVM needs a few seconds. This asks the broker for real.
     healthcheck:
       test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]

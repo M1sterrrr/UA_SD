@@ -27,14 +27,17 @@ NORTE, WS3–WS4 and OP2 in CENTRO, WS5–WS6 and OP3 in SUR.
 `<STX>data<ETX><LRC>` (LRC = XOR of the data bytes) and answered with `ACK`/`NACK`
 (resent up to 3 times). The data is `OPCODE#field#field`, e.g. `AUTH#WS2`, `LEAK#WS2`, `PING#WS2`.
 
-**Kafka** (`wm_common/kafka_msgs.py`): JSON messages on four topics.
+**Kafka** (`wm_common/kafka_msgs.py`): JSON messages on four topics, each with one
+partition per region (partition 0 = NORTE, 1 = CENTRO, 2 = SUR). FO and WS_E read only
+their region's partition; Central reads all of them. The FO never reads the stations'
+topics: Central relays the telemetry and the summary of the operator's own irrigation.
 
-| Topic | Written by | Read by | Messages |
-|---|---|---|---|
-| `wm.requests` | FO, WS_E | Central | `IRRIGATION_REQUEST` |
-| `wm.ws.commands` | Central | WS_E | `START`, `STOP`, `BLOCK`, `ACTIVATE` |
-| `wm.ws.events` | WS_E | Central, FO | `TELEMETRY`, `FINISHED` |
-| `wm.fo.notifications` | Central | FO, WS_E | `REQUEST_STATUS`, `STATIONS` |
+| Topic | Key | Written by | Read by | Messages |
+|---|---|---|---|---|
+| `wm.fo.requests` | operator_id | FO, Central admin | Central | `IRRIGATION_REQUEST` |
+| `wm.fo.notifications` | operator_id | Central | FO | `REQUEST_STATUS`, `STATIONS`, relayed `TELEMETRY`/`FINISHED` |
+| `wm.ws.commands` | ws_id | Central | WS_E | `START`, `STOP`, `BLOCK`, `ACTIVATE`, `REQUEST_STATUS` |
+| `wm.ws.events` | ws_id | WS_E | Central | `TELEMETRY`, `FINISHED`, `IRRIGATION_REQUEST` (engine menu) |
 
 ## Running
 

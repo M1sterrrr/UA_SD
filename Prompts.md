@@ -39,3 +39,6 @@ add a short comment before every module, method and at the top of each file expl
 i want a tiny local menu on the monitor, just s for status (central connected?, engine address, health). how do i run input() in a thread without freezing the rest?
 
 Ive added regions for our watering stations, show me all the exact places where the code needs to be changed to ensure the program working correctly
+
+for the region thing in the pdf, kafka needs one partition per region. if i just put the region in the message key, does kafka put it on the right partition, or do i have to pick the partition number myself when producing
+

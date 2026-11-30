@@ -62,9 +62,10 @@ def handle_report(
     if msg.op not in REPORT_STATES or msg.fields != [ws_id]:
         return Message(OpCode.KO, ["unexpected message"])
     previous = table.set_state(ws_id, REPORT_STATES[msg.op])
-    if msg.op == OpCode.LEAK and previous == WSState.WATERING:
+    region = table.region_of(ws_id)
+    if msg.op == OpCode.LEAK and previous == WSState.WATERING and region is not None:
         # a fault during irrigation: make sure the engine closes the valve
-        km.publish(producer, km.WS_COMMANDS, ws_id, km.MsgType.STOP,
+        km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.STOP,
                    ws_id=ws_id, reason=km.EndReason.LEAK)
         print(f"[WM_Central] {ws_id} leaked while watering: STOP sent")
     return Message(OpCode.OK)

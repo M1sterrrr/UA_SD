@@ -1,7 +1,8 @@
-# Aplikacja operatora polowego (WM_FO). Rozmawia WYŁĄCZNIE przez Kafkę: wysyła
-# IRRIGATION_REQUEST do wm.requests, czyta werdykty Central z wm.fo.notifications
-# i telemetrię stacji wprost z wm.ws.events (zostawia tylko wiadomości ze swoim
-# request_id). Tryby: interaktywny ("WS2 30", "list") albo z pliku z prośbami.
+# Aplikacja operatora polowego (WM_FO). Rozmawia WYŁĄCZNIE przez Kafkę i tylko z Central:
+# wysyła IRRIGATION_REQUEST do wm.fo.requests, a z wm.fo.notifications czyta werdykty,
+# listę stacji oraz telemetrię i podsumowania, które Central przekazuje od stacji.
+# Czyta tylko partycję swojego regionu i zostawia wiadomości ze swoim request_id.
+# Tryby: interaktywny ("WS2 30", "list") albo z pliku z prośbami.
 import argparse
 import time
 
@@ -73,7 +74,7 @@ def run_request(producer: Producer, consumer: Consumer, operator_id: str, region
                 ws_id: str, duration: int) -> None:
     """One irrigation from start to end: request, verdict, telemetry, summary."""
     request_id = km.new_request_id()
-    km.publish(producer, km.REQUESTS, ws_id, km.MsgType.IRRIGATION_REQUEST,
+    km.publish(producer, km.FO_REQUESTS, region, operator_id, km.MsgType.IRRIGATION_REQUEST,
                request_id=request_id, operator_id=operator_id,
                ws_id=ws_id, duration=duration, region=region)
     print(f"[WM_FO] request {request_id} sent: {ws_id} for {duration} s")
@@ -174,7 +175,7 @@ def run_interactive(producer: Producer, consumer: Consumer, operator_id: str,
 
 
 # Start FO: argumenty (broker, ID operatora, region, opcjonalny plik), producent, TRWAŁY
-# konsument "fo-<ID>" na wm.fo.notifications + wm.ws.events, potem catch_up,
+# konsument "fo-<ID>" na partycji regionu w wm.fo.notifications, potem catch_up,
 # lista stacji i tryb plikowy albo interaktywny. Na końcu zamyka konsumenta.
 def run() -> None:
     parser = argparse.ArgumentParser(prog="WM_FO")
@@ -188,10 +189,9 @@ def run() -> None:
     producer = km.make_producer(args.broker)
     # durable: one group per operator, so a restarted FO gets what it missed
     # (only one FO per operator ID: two would share, and fight over, the same group)
-    consumer = km.make_consumer(
-        args.broker, f"fo-{args.operator_id}", [km.FO_NOTIFICATIONS, km.WS_EVENTS],
-        durable=True,
-    )
+    consumer = km.new_consumer(args.broker, f"fo-{args.operator_id}", durable=True)
+    # only our region's partition: the other regions' traffic never reaches us
+    km.assign_region(consumer, [km.FO_NOTIFICATIONS], args.region, durable=True)
     print(f"[WM_FO] operator {args.operator_id} ({args.region}), Kafka at {args.broker}")
     try:
         catch_up(consumer, args.operator_id)

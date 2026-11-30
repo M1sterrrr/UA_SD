@@ -3,25 +3,31 @@
 # "skrzynka pocztowa" pośrodku: nadawca publikuje wiadomość w temacie, a każdy, kto
 # subskrybuje ten temat, ją czyta – nadawca i odbiorca nie muszą się znać ani działać
 # w tym samym momencie. Tabelka w docstringu niżej mówi, kto pisze i kto czyta każdy temat.
+# Każdy temat ma tyle partycji, ile regionów: partycja nr i = region REGIONS[i].
 """Kafka side of the protocol: topics, message types, JSON encoding, client setup.
 
-Topic               Key          Producer        Consumer            Message types
-------------------  -----------  --------------  ------------------  ----------------------------
-wm.requests         ws_id        WM_FO, WM_WS_E  WM_Central          IRRIGATION_REQUEST
-wm.ws.commands      ws_id        WM_Central      WM_WS_E             START, STOP, BLOCK, ACTIVATE
-wm.ws.events        ws_id        WM_WS_E         WM_Central, WM_FO   TELEMETRY, FINISHED
-wm.fo.notifications operator_id  WM_Central      WM_FO, WM_WS_E      REQUEST_STATUS, STATIONS
+Topic                Key          Producer           Consumer    Message types
+-------------------  -----------  -----------------  ----------  --------------------------------
+wm.fo.requests       operator_id  WM_FO, Central(*)  WM_Central  IRRIGATION_REQUEST
+wm.fo.notifications  operator_id  WM_Central         WM_FO       REQUEST_STATUS, STATIONS,
+                                                                 TELEMETRY, FINISHED (relayed)
+wm.ws.commands       ws_id        WM_Central         WM_WS_E     START, STOP, BLOCK, ACTIVATE,
+                                                                 REQUEST_STATUS
+wm.ws.events         ws_id        WM_WS_E            WM_Central  TELEMETRY, FINISHED,
+                                                                 IRRIGATION_REQUEST (menu "w")
+(*) the admin's "start" command
 
-The FO reads wm.ws.events directly and keeps only events with its own request_id.
-If an engine cannot start (fault), it answers START with FINISHED (reason LEAK) at once.
+Every topic has one partition per region (partition i = REGIONS[i]); a message goes to
+the partition of the region it concerns. The FO and the engine read only their region's
+partition (assign); Central reads them all (subscribe). The FO never reads wm.ws.*:
+Central relays what an operator needs (in Release 2 wm.ws.* will be encrypted with keys
+the FO does not have).
 
 Every message value is a JSON object with a "type" field, e.g.
     {"type": "IRRIGATION_REQUEST", "request_id": "a1b2", "operator_id": "OP1",
      "ws_id": "WS2", "duration": 30, "region": "NORTE"}
-
-Consumers only care about LIVE messages: each run joins a brand-new consumer group
-that starts at the end of the topic, so old commands are never replayed.
 """
+
 import json
 import time
 import uuid
@@ -34,31 +40,38 @@ from confluent_kafka import (
     Producer,
     TopicPartition,
 )
-from confluent_kafka.admin import AdminClient, NewTopic
+from confluent_kafka.admin import AdminClient, NewPartitions, NewTopic
 
-# Nazwy 4 tematów. Kluczem wiadomości jest zwykle ws_id (dla powiadomień operator_id).
-REQUESTS = "wm.requests"
+from wm_common.regions import REGIONS
+
+# Nazwy 4 tematów: wm.fo.* to rozmowa z operatorami, wm.ws.* to rozmowa ze stacjami.
+FO_REQUESTS = "wm.fo.requests"
+FO_NOTIFICATIONS = "wm.fo.notifications"
 WS_COMMANDS = "wm.ws.commands"
 WS_EVENTS = "wm.ws.events"
-FO_NOTIFICATIONS = "wm.fo.notifications"
+TOPICS = (FO_REQUESTS, FO_NOTIFICATIONS, WS_COMMANDS, WS_EVENTS)
 
 
 # Pole "type" w każdym JSON-ie – po nim odbiorca wybiera, co zrobić
 # (np. kafka_handler.consume w Central, handle_command w silniku, pętle w FO).
 class MsgType(StrEnum):
-    # wm.requests
-    IRRIGATION_REQUEST = "IRRIGATION_REQUEST"  # request_id, operator_id, ws_id, duration, region
+    # wm.fo.requests, wm.ws.events (menu "w" silnika)
+    IRRIGATION_REQUEST = (
+        "IRRIGATION_REQUEST"  # request_id, operator_id, ws_id, duration, region
+    )
     # wm.ws.commands
-    START = "START"                            # ws_id, request_id, operator_id, duration
-    STOP = "STOP"                              # ws_id, reason
-    BLOCK = "BLOCK"                            # ws_id
-    ACTIVATE = "ACTIVATE"                      # ws_id
-    # wm.ws.events
-    TELEMETRY = "TELEMETRY"                    # ws_id, request_id, flow, volume, elapsed
-    FINISHED = "FINISHED"                      # ws_id, request_id, volume, duration, reason
-    # wm.fo.notifications
-    REQUEST_STATUS = "REQUEST_STATUS"          # request_id, operator_id, ws_id, status, reason
-    STATIONS = "STATIONS"                      # stations: [{id, location, region, state}, ...]
+    START = "START"  # ws_id, request_id, operator_id, duration
+    STOP = "STOP"  # ws_id, reason
+    BLOCK = "BLOCK"  # ws_id
+    ACTIVATE = "ACTIVATE"  # ws_id
+    # wm.ws.events (Central relays them to wm.fo.notifications)
+    TELEMETRY = "TELEMETRY"  # ws_id, request_id, operator_id, flow, volume, elapsed
+    FINISHED = "FINISHED"  # ws_id, request_id, operator_id, volume, duration, reason
+    # wm.fo.notifications, wm.ws.commands (answer to the menu "w")
+    REQUEST_STATUS = (
+        "REQUEST_STATUS"  # request_id, operator_id, ws_id, region, status, reason
+    )
+    STATIONS = "STATIONS"  # stations: [{id, location, region, state}, ...]
 
 
 # Etapy odpowiedzi Central na prośbę: RECEIVED -> AUTHORIZED albo DENIED.
@@ -66,9 +79,9 @@ class MsgType(StrEnum):
 class Status(StrEnum):
     """The "status" field of REQUEST_STATUS."""
 
-    RECEIVED = "RECEIVED"      # Central got the request and is checking it
+    RECEIVED = "RECEIVED"  # Central got the request and is checking it
     AUTHORIZED = "AUTHORIZED"  # all checks passed
-    DENIED = "DENIED"          # a check failed; "reason" says which
+    DENIED = "DENIED"  # a check failed; "reason" says which
 
 
 # Dlaczego podlewanie się skończyło – pole "reason" w FINISHED, ustawiane w water()
@@ -77,19 +90,26 @@ class EndReason(StrEnum):
     """The "reason" field of FINISHED."""
 
     TIME_LIMIT = "TIME_LIMIT"  # the requested duration was reached
-    STOPPED = "STOPPED"        # the station's menu "s", or a STOP command from Central
-    LEAK = "LEAK"              # a fault was detected while watering
-    BLOCKED = "BLOCKED"        # Central put the station out of service
+    STOPPED = "STOPPED"  # the station's menu "s", or a STOP command from Central
+    LEAK = "LEAK"  # a fault was detected while watering
+    BLOCKED = "BLOCKED"  # Central put the station out of service
+
+
+# Numer partycji regionu = jego pozycja w REGIONS. Nieznany region -> ValueError.
+def partition_of(region: str) -> int:
+    """partition_of("CENTRO") -> 1"""
+    return REGIONS.index(region)
 
 
 # Słownik pól -> bajty JSON z dopisanym polem "type". Używana przez publish().
+# To jedyne miejsce, gdzie wiadomość staje się bajtami (w Release 2 dojdzie tu szyfrowanie).
 def encode(msg_type: MsgType, **fields) -> bytes:
     """encode(MsgType.STOP, ws_id="WS1") -> b'{"type": "STOP", "ws_id": "WS1"}'"""
     return json.dumps({"type": msg_type, **fields}).encode()
 
 
 # Bajty JSON -> słownik; "type" zamieniany na MsgType (nieznany typ -> ValueError).
-# Używana przez poll().
+# Używana przez poll_with_topic().
 def decode(raw: bytes) -> dict:
     """The reverse of encode(). Raises ValueError on bad JSON or an unknown type."""
     msg = json.loads(raw)
@@ -97,33 +117,53 @@ def decode(raw: bytes) -> dict:
     return msg
 
 
-# Wysyła jedną wiadomość do tematu i czeka (flush), aż Kafka ją zapisze – wiadomość
-# na pewno wyszła, zanim program pójdzie dalej. Wołają ją wszyscy nadawcy: Central
-# (notify, START, STOP, BLOCK, ACTIVATE, STATIONS), silnik (TELEMETRY, FINISHED,
-# prośba z menu "w") i FO (IRRIGATION_REQUEST).
-def publish(producer: Producer, topic: str, key: str, msg_type: MsgType, **fields) -> None:
-    """Send one message and wait until Kafka has stored it."""
-    producer.produce(topic, key=key, value=encode(msg_type, **fields))
+# Wysyła jedną wiadomość do partycji regionu `region` i czeka (flush), aż Kafka ją
+# zapisze. Klucz dalej opisuje, kogo wiadomość dotyczy (ws_id / operator_id); partycję
+# wybieramy sami (partition=), więc nie zależy ona od skrótu (hash) klucza.
+# "/" = parametry przed nim są TYLKO pozycyjne, więc pole wiadomości też może nazywać się
+# region (region=... trafia do **fields, a nie do parametru, który wybiera partycję).
+def publish(
+    producer: Producer,
+    topic: str,
+    region: str,
+    key: str,
+    msg_type: MsgType,
+    /,
+    **fields,
+) -> None:  # / = positional-only parameters (pyrefly)
+    """Send one message to `region`'s partition and wait until Kafka has stored it."""
+    producer.produce(
+        topic, key=key, value=encode(msg_type, **fields), partition=partition_of(region)
+    )
     producer.flush()
 
 
-# Czeka max `timeout` s na następną wiadomość; zwraca ją zdekodowaną albo None.
-# Błędy Kafki i "śmieci" są pomijane, więc pętle wywołujące nie muszą ich obsługiwać.
-# Używają jej: kafka_handler.consume (Central), command_loop (silnik) i pętle FO.
-def poll(consumer: Consumer, timeout: float = 1.0) -> dict | None:
-    """Wait up to `timeout` s for the next message. Returns it decoded, or None if
-    nothing arrived (empty, Kafka errors and garbage messages are skipped too)."""
+# Czeka max `timeout` s na następną wiadomość; zwraca (temat, wiadomość) albo None.
+# Temat jest potrzebny Central: prośba z wm.fo.requests (od FO) dostaje odpowiedź
+# gdzie indziej niż prośba z wm.ws.events (z menu silnika). Błędy Kafki i "śmieci"
+# są pomijane, więc pętle wywołujące nie muszą ich obsługiwać.
+def poll_with_topic(
+    consumer: Consumer, timeout: float = 1.0
+) -> tuple[str, dict] | None:
+    """Wait up to `timeout` s for the next message. Returns (topic, message), or None
+    if nothing arrived (empty, Kafka errors and garbage messages are skipped too)."""
     raw = consumer.poll(timeout)
     if raw is None or raw.error():
         return None
-    value = raw.value()
-    if value is None:
+    value, topic = raw.value(), raw.topic()
+    if value is None or topic is None:
         return None
     try:
-        return decode(value)
+        return topic, decode(value)
     except (ValueError, KeyError) as e:
         print(f"[kafka] ignoring bad message ({e!r})")
         return None
+
+
+# To samo bez tematu – dla tych, którzy czytają jeden temat (FO, silnik).
+def poll(consumer: Consumer, timeout: float = 1.0) -> dict | None:
+    received = poll_with_topic(consumer, timeout)
+    return received[1] if received else None
 
 
 # Losowe 8-znakowe ID prośby. Każda odpowiedź (REQUEST_STATUS, START, TELEMETRY,
@@ -135,7 +175,7 @@ def new_request_id() -> str:
 
 
 # Wspólne ustawienia klienta Kafki: adres brokera + wyciszenie logów biblioteki.
-# Używana przez make_producer, ensure_topics i make_consumer.
+# Używana przez make_producer, ensure_topics i new_consumer.
 def base_config(broker: tuple[str, int]) -> dict:
     """Settings every Kafka client of ours shares."""
     host, port = broker
@@ -154,14 +194,18 @@ def make_producer(broker: tuple[str, int]) -> Producer:
     return Producer(base_config(broker))
 
 
-# Tworzy nasze 4 tematy przez AdminClient, jeśli jeszcze nie istnieją
-# (błąd TOPIC_ALREADY_EXISTS jest ignorowany). Wołana na początku make_consumer().
+# Tworzy nasze 4 tematy (po jednej partycji na region), jeśli jeszcze nie istnieją.
+# Temat założony wcześniej z mniejszą liczbą partycji (np. stary, z 1 partycją) dostaje
+# brakujące partycje. Liczbę partycji można tylko ZWIĘKSZYĆ, nigdy zmniejszyć.
+# Wołają ją: Central na starcie (przed pierwszą publikacją) i new_consumer().
 def ensure_topics(broker: tuple[str, int]) -> None:
-    """Create our topics if they don't exist yet. A consumer can't subscribe to a
-    topic that was never created (only producers create topics automatically)."""
+    """Create our topics with one partition per region, or add the missing partitions.
+    (A consumer can't subscribe to a topic that was never created, and a producer
+    can't write to a partition that doesn't exist.)"""
     admin = AdminClient(base_config(broker))
-    wanted = [NewTopic(t, num_partitions=1, replication_factor=1)
-              for t in (REQUESTS, WS_COMMANDS, WS_EVENTS, FO_NOTIFICATIONS)]
+    wanted = [
+        NewTopic(t, num_partitions=len(REGIONS), replication_factor=1) for t in TOPICS
+    ]
     # without a timeout this waits silently for as long as Kafka is down
     for future in admin.create_topics(wanted, request_timeout=10).values():
         try:
@@ -170,37 +214,66 @@ def ensure_topics(broker: tuple[str, int]) -> None:
             if e.args[0].code() != KafkaError.TOPIC_ALREADY_EXISTS:
                 raise
 
+    existing = admin.list_topics(timeout=10).topics
+    grow = [
+        NewPartitions(t, len(REGIONS))
+        for t in TOPICS
+        if t in existing and len(existing[t].partitions) < len(REGIONS)
+    ]
+    if not grow:
+        return
+    for future in admin.create_partitions(grow, request_timeout=10).values():
+        try:
+            future.result()
+        except KafkaException as e:  # another app has just grown it: fine
+            if e.args[0].code() != KafkaError.INVALID_PARTITIONS:
+                raise
 
-# Tworzy konsumenta (odbiorcę) i subskrybuje tematy. Czeka, aż broker naprawdę
-# przydzieli partycje (inaczej pierwsze wiadomości mogłyby przepaść); po `timeout` s
-# rzuca ConnectionError (Central łapie go i ponawia w connect_consumer).
-# durable=False (Central "central", silnik "engine"): nowa grupa przy każdym starcie,
-# czyta tylko wiadomości od teraz. durable=True (FO "fo-OP1"): stała grupa, Kafka
-# pamięta pozycję czytania, więc po restarcie FO dostaje to, co przegapił (catch_up).
-def make_consumer(broker: tuple[str, int], name: str, topics: list[str],
-                  timeout: float = 15.0, durable: bool = False) -> Consumer:
+
+# Tworzy konsumenta (odbiorcę), jeszcze bez tematów. Najpierw upewnia się, że tematy
+# istnieją. durable=False (Central, silnik): nowa grupa przy każdym starcie, czyta tylko
+# wiadomości od teraz. durable=True (FO "fo-OP1"): stała grupa, Kafka pamięta pozycję
+# czytania, więc po restarcie FO dostaje to, co przegapił (catch_up).
+def new_consumer(broker: tuple[str, int], name: str, durable: bool = False) -> Consumer:
     """durable=False: a fresh group every run, it only sees messages produced from now on.
     durable=True: the group is always `name`, so Kafka remembers where we stopped
-    reading and, after a restart, first delivers everything we missed.
-    Returns once the broker has actually assigned the topics to it."""
+    reading and, after a restart, first delivers everything we missed."""
     ensure_topics(broker)
-    host, port = broker
-    config = {**base_config(broker), "auto.offset.reset": "latest"}  # first run: start at the end
+    config = {
+        **base_config(broker),
+        "auto.offset.reset": "latest",
+    }  # first run: start at the end
     if durable:
         config |= {
             "group.id": name,
             # static membership: after a crash the restarted consumer takes its old place
             # at once, instead of waiting ~45 s for Kafka to declare the old one dead
             "group.instance.id": name,
-            "enable.auto.commit": True,       # store our reading position...
+            "enable.auto.commit": True,  # store our reading position...
             "auto.commit.interval.ms": 1000,  # ...every second
         }
     else:
         config |= {
             "group.id": f"{name}-{uuid.uuid4().hex[:8]}",  # new group every run
-            "enable.auto.commit": False,                   # throwaway group: nothing to remember
+            "enable.auto.commit": False,  # throwaway group: nothing to remember
         }
-    consumer = Consumer(config)
+    return Consumer(config)
+
+
+# Central: konsument WSZYSTKICH partycji tematów (subscribe). Czeka, aż broker naprawdę
+# przydzieli partycje (inaczej pierwsze wiadomości mogłyby przepaść); po `timeout` s
+# rzuca ConnectionError (Central łapie go i ponawia w connect_consumer).
+def make_consumer(
+    broker: tuple[str, int],
+    name: str,
+    topics: list[str],
+    timeout: float = 15.0,
+    durable: bool = False,
+) -> Consumer:
+    """A consumer of every partition of `topics`. Returns once the broker has
+    actually assigned the topics to it."""
+    host, port = broker
+    consumer = new_consumer(broker, name, durable)
     assigned = []
     consumer.subscribe(topics, on_assign=lambda c, partitions: assigned.append(True))
     deadline = time.monotonic() + timeout
@@ -214,8 +287,35 @@ def make_consumer(broker: tuple[str, int], name: str, topics: list[str],
         # auto-commit, the restart would jump to "latest" and skip what we missed.
         # So store "the end of the topic" as our position straight away.
         saved = consumer.committed(consumer.assignment(), timeout=10)
-        fresh = [TopicPartition(p.topic, p.partition, consumer.get_watermark_offsets(p)[1])
-                 for p in saved if p.offset < 0]  # negative offset = nothing stored
+        fresh = [
+            TopicPartition(p.topic, p.partition, consumer.get_watermark_offsets(p)[1])
+            for p in saved
+            if p.offset < 0
+        ]  # negative offset = nothing stored
         if fresh:
             consumer.commit(offsets=fresh, asynchronous=False)
     return consumer
+
+
+# FO i silnik: czytają TYLKO partycję swojego regionu. assign() zamiast subscribe():
+# sami wybieramy partycje, bez grupy, która by je dzieliła. Pozycja startowa: zapamiętana
+# przez trwałą grupę (durable, FO po restarcie) albo koniec partycji (high watermark).
+# Koniec podajemy jako konkretny numer, więc wszystko, co ktoś wyśle po tym wywołaniu,
+# na pewno przeczytamy. Błąd Kafki -> KafkaException (wywołujący może ponowić).
+def assign_region(
+    consumer: Consumer, topics: list[str], region: str, durable: bool = False
+) -> None:
+    """Read only `region`'s partition of `topics`, starting where a durable group
+    stopped last time, or else at the current end of the partition."""
+    partition = partition_of(region)
+    start = [TopicPartition(t, partition) for t in topics]
+    if durable:
+        start = consumer.committed(start, timeout=10)  # offset < 0: nothing stored yet
+    for tp in start:
+        if tp.offset < 0:
+            tp.offset = consumer.get_watermark_offsets(tp, timeout=10)[1]
+    consumer.assign(start)
+    if durable:
+        # store the start position at once, so a crash before the first auto-commit
+        # doesn't make the next run skip what it missed
+        consumer.commit(offsets=start, asynchronous=False)
