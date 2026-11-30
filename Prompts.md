@@ -35,3 +35,5 @@ Prompt: go through the whole repo and add polish comments to every function, wha
 -==-
 
 add a short comment before every module, method and at the top of each file explaining exactly what it does and how
+
+i want a tiny local menu on the monitor, just s for status (central connected?, engine address, health). how do i run input() in a thread without freezing the rest?

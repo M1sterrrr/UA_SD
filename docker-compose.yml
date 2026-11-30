@@ -76,6 +76,8 @@ services:
     image: wm-ws-m
     build: { context: ., dockerfile: WM_WS/WM_WS_M/Dockerfile }
     command: ["6001", "central:5500", "WS2"]
+    stdin_open: true  # the monitor menu (s = status) via `docker compose attach monitor-ws2`
+    tty: true
   engine-ws2:
     image: wm-ws-e
     build: { context: ., dockerfile: WM_WS/WM_WS_E/Dockerfile }
@@ -91,6 +93,8 @@ services:
     image: wm-ws-m
     build: { context: ., dockerfile: WM_WS/WM_WS_M/Dockerfile }
     command: ["6001", "central:5500", "WS3"]
+    stdin_open: true  # the monitor menu (s = status) via `docker compose attach monitor-ws3`
+    tty: true
   engine-ws3:
     image: wm-ws-e
     build: { context: ., dockerfile: WM_WS/WM_WS_E/Dockerfile }

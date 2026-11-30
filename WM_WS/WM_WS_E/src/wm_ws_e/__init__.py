@@ -170,7 +170,8 @@ def command_loop(consumer: Consumer, producer: Producer, me: EngineState,
 
 
 # Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id i lokalizację, odpowiada OK;
-# HEALTH -> OK albo KO (gdy jest awaria). Działa, aż monitor się rozłączy (ConnectionError).
+# HEALTH -> OK albo KO (gdy jest awaria); KO od monitora = odmowa (inny silnik jest już
+# podłączony) -> ConnectionError i ponowna próba za 3 s. Działa, aż monitor się rozłączy.
 def monitor_loop(sock: socket.socket, me: EngineState) -> None:
     """Answer the monitor's IDENTIFY and HEALTH requests until it disconnects."""
     while True:
@@ -181,6 +182,8 @@ def monitor_loop(sock: socket.socket, me: EngineState) -> None:
             send(sock, Message(OpCode.OK))
         elif msg.op == OpCode.HEALTH:
             send(sock, Message(OpCode.KO if me.fault.is_set() else OpCode.OK))
+        elif msg.op == OpCode.KO:  # the monitor refuses us (another engine is connected)
+            raise ConnectionError(f"monitor refused us: {', '.join(msg.fields)}")
         else:
             send(sock, Message(OpCode.KO, ["unknown request"]))
 
@@ -222,8 +225,8 @@ def run() -> None:
             print(f"[WM_WS_E] connected to monitor at {args.monitor}")
             try:
                 monitor_loop(sock, me)
-            except ConnectionError:
-                print("[WM_WS_E] lost the monitor, reconnecting")
+            except ConnectionError as e:
+                print(f"[WM_WS_E] lost the monitor ({e}), reconnecting")
                 me.stop_watering.set()  # nobody supervises us now: close the valve
             finally:
                 sock.close()

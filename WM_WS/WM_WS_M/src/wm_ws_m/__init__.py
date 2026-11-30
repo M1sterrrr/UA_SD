@@ -2,6 +2,8 @@
 # AUTH, PING co 2 s, LEAK/RECOVERED) i SERWEREM dla swojego silnika (gniazdo: IDENTIFY,
 # potem HEALTH co 1 s). Gdy silnik odpowie KO albo zamilknie, monitor zgłasza Central
 # awarię (LEAK). Monitor w ogóle nie używa Kafki.
+# Wątki: główny przyjmuje silniki (accept), każdy silnik ma własny wątek, jeden wątek
+# rozmawia z Central, jeden obsługuje menu z klawiatury.
 import argparse
 import socket
 import sys
@@ -17,93 +19,120 @@ AUTH_TIMEOUT = 5.0     # seconds to connect to and get an answer from Central
 PING_INTERVAL = 2.0    # heartbeat to Central (Central drops us after ~3 missed ones)
 RETRY_DELAY = 3.0      # seconds between reconnection attempts
 
+MENU = "[WM_WS_M] menu: s = status"
 
-# Połączenie monitora z Central. Używają go dwa wątki naraz: heartbeat_loop (PING)
-# i główny wątek pilnujący silnika (LEAK/RECOVERED), więc każda wymiana
-# wiadomość–odpowiedź odbywa się pod jedną blokadą – odpowiedzi się nie pomieszają.
+
+# Połączenie monitora z Central. Gniazda używa TYLKO jeden wątek (run), więc nie
+# potrzeba blokady. Inne wątki nie wysyłają nic same: zmieniają `healthy` i ustawiają
+# zdarzenie health_changed, a wątek Central wysyła AKTUALNY stan. Dzięki temu po
+# zerwaniu połączenia nie wysyłamy starych, nieaktualnych zgłoszeń, tylko stan "teraz".
 class CentralLink:
-    """The monitor's connection to CENTRAL. It authenticates, sends a heartbeat,
-    and reconnects by itself whenever the connection breaks. Two threads use it
-    (heartbeat + engine watcher), so every exchange happens under one lock."""
+    """The monitor's connection to CENTRAL. Only the thread running run() touches
+    the socket; other threads just report the engine's health through report_health()."""
 
     # Zapamiętuje adres Central i ID stacji; samo połączenie powstaje dopiero w connect().
     def __init__(self, address: tuple[str, int], ws_id: str) -> None:
         self.address = address
         self.ws_id = ws_id
-        self.lock = threading.Lock()
         self.sock: socket.socket | None = None
         self.location = ""
-        self.healthy: bool | None = None  # last engine health we know (None = no engine)
+        self.connected = threading.Event()  # set while Central has accepted us
+        self.healthy: bool | None = None    # last engine health we know (None = no engine yet)
+        self.health_changed = threading.Event()  # "healthy changed, tell Central"
 
     # Łączy się z Central i wysyła AUTH#<ws_id>, ponawiając co 3 s, aż Central odpowie
-    # OK#<lokalizacja>. KO "already connected" -> czekamy, aż Central zapomni stare połączenie;
-    # inne KO (nieznana stacja) -> koniec programu. Po połączeniu, jeśli silnik jest zdrowy,
-    # od razu wysyła RECOVERED (Central startuje stację jako LEAK).
-    # Wołana z run() na starcie i z send() po zerwaniu połączenia.
-    def connect(self) -> None:
-        """Keep trying until Central accepts us. Exits only if Central says this
-        station doesn't exist (retrying would never help)."""
+    # OK#<lokalizacja>. Odmowa przy pierwszym starcie (np. nieznana stacja) kończy
+    # program – ponawianie nic nie da. Później (ponowne łączenie w wątku) tylko ponawiamy:
+    # sys.exit() w wątku zakończyłby sam wątek, a nie program.
+    def connect(self, exit_if_rejected: bool) -> None:
+        """Keep trying until Central accepts us."""
         while True:
             try:
                 sock = socket.create_connection(self.address, timeout=AUTH_TIMEOUT)
                 send(sock, Message(OpCode.AUTH, [self.ws_id]))
                 reply = recv(sock)
             except (OSError, ValueError) as e:  # refused, timed out, or not our protocol
-                print(f"[WM_WS_M] Central not reachable ({e}), retrying in {RETRY_DELAY:.0f} s")
+                print(f"[WM_WS_M] Unable to connect to WM_Central ({e}), "
+                      f"retrying in {RETRY_DELAY:.0f} s")
                 time.sleep(RETRY_DELAY)
                 continue
             if reply.op == OpCode.OK:
                 break
             sock.close()
-            if reply.fields != ["already connected"]:
-                sys.exit(f"[WM_WS_M] Central rejected station {self.ws_id}: {reply.fields}")
-            # Central still remembers our old connection; it forgets it after a timeout
-            print(f"[WM_WS_M] Central still sees the old connection, retrying in {RETRY_DELAY:.0f} s")
+            reason = ", ".join(reply.fields)
+            # "already connected": Central still remembers our old connection, it forgets
+            # it after a timeout, so retrying helps. Anything else at startup does not.
+            if exit_if_rejected and reason != "already connected":
+                sys.exit(f"[WM_WS_M] Central rejected station {self.ws_id}: {reason}")
+            print(f"[WM_WS_M] Central refused us ({reason}), retrying in {RETRY_DELAY:.0f} s")
             time.sleep(RETRY_DELAY)
 
         sock.settimeout(AUTH_TIMEOUT)  # every later answer from Central must be quick too
         self.sock, self.location = sock, reply.fields[0]
+        self.connected.set()
         print(f"[WM_WS_M] authenticated with Central, location: {self.location}")
-        if self.healthy:  # Central starts us as LEAK: tell it the engine is fine
-            self._exchange(OpCode.RECOVERED)
+        if self.healthy is not None:  # Central starts us as LEAK: send our real health
+            self.health_changed.set()
 
-    # Wysyła "OP#ws_id" i czeka na odpowiedź Central. Wywołujący trzyma blokadę (send)
-    # albo działa, zanim wystartował drugi wątek (connect wołane z run()).
-    def _exchange(self, op: OpCode) -> Message:
-        assert self.sock is not None
-        send(self.sock, Message(op, [self.ws_id]))
-        return recv(self.sock)
+    # Zamyka zerwane połączenie; następny obrót pętli run() połączy się od nowa.
+    def _drop(self) -> None:
+        self.connected.clear()
+        if self.sock:
+            self.sock.close()
+        self.sock = None
 
-    # Bezpieczna wątkowo wymiana z Central. Przy błędzie połączenia zamyka gniazdo
-    # i łączy się ponownie (connect), co przy okazji odsyła aktualny stan zdrowia.
-    def send(self, op: OpCode) -> None:
-        """Send one message to Central; if the connection is broken, reconnect."""
-        with self.lock:
+    # Wywoływana przez wątek silnika: zapamiętuje nowy stan i budzi wątek Central.
+    # Przypisanie bool jest w Pythonie atomowe, a Event jest bezpieczny wątkowo.
+    def report_health(self, healthy: bool) -> None:
+        self.healthy = healthy
+        self.health_changed.set()
+
+    # Wątek Central. Czeka max 2 s na zmianę zdrowia: jeśli przyszła -> wysyła
+    # RECOVERED albo LEAK, jeśli nie -> PING (heartbeat). Najpierw clear(), potem odczyt
+    # `healthy`, więc zmiana w międzyczasie nie zginie (zdarzenie znowu będzie ustawione).
+    # Błąd połączenia -> _drop() i ponowne connect(), które samo odeśle aktualny stan.
+    def run(self) -> None:
+        """Runs in its own thread: the only user of the socket to Central."""
+        while True:
+            if self.sock is None:
+                self.connect(exit_if_rejected=False)
+            if self.health_changed.wait(PING_INTERVAL):
+                self.health_changed.clear()
+                op = OpCode.RECOVERED if self.healthy else OpCode.LEAK
+            else:
+                op = OpCode.PING
             try:
-                reply = self._exchange(op)
+                assert self.sock is not None
+                send(self.sock, Message(op, [self.ws_id]))
+                reply = recv(self.sock)
             except (OSError, ValueError) as e:
-                print(f"[WM_WS_M] lost connection to Central ({e}), reconnecting")
-                if self.sock:
-                    self.sock.close()
-                self.connect()  # also re-sends our current health
-                return
+                print(f"[WM_WS_M] lost connection to WM_Central ({e}), reconnecting")
+                self._drop()
+                continue
             if reply.op != OpCode.OK:
                 print(f"[WM_WS_M] Central did not accept {op}: {reply.fields}")
 
-    # Zapamiętuje zdrowie silnika i zgłasza je Central: RECOVERED (zdrowy) albo LEAK.
-    # Wołana z update_health().
-    def report_health(self, healthy: bool) -> None:
-        self.healthy = healthy
-        self.send(OpCode.RECOVERED if healthy else OpCode.LEAK)
 
-    # Wątek: co 2 s PING do Central. Dzięki temu Central wie, że monitor żyje (bez PING-ów
-    # po 6 s ustawiłby DISCONNECTED), a monitor szybko zauważa, że Central padł.
-    def heartbeat_loop(self) -> None:
-        """Runs in its own thread: PING Central every few seconds. This is how a dead
-        Central is noticed quickly, even when the station has nothing to report."""
-        while True:
-            time.sleep(PING_INTERVAL)
-            self.send(OpCode.PING)
+# Pilnuje, żeby do stacji był podłączony najwyżej JEDEN silnik naraz. Wątki silników
+# sprawdzają i zajmują miejsce w jednym kroku pod blokadą (jak reserve() w Central).
+class EngineSlot:
+    """Only one engine may be connected to a station's monitor at a time."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.addr: tuple | None = None  # the connected engine's address
+
+    # True, jeśli miejsce było wolne i teraz należy do silnika spod `addr`.
+    def take(self, addr: tuple) -> bool:
+        with self._lock:
+            if self.addr is not None:
+                return False
+            self.addr = addr
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self.addr = None
 
 
 # Jedno sprawdzenie zdrowia: HEALTH do silnika; True gdy odpowie OK, False gdy KO.
@@ -115,41 +144,79 @@ def check_engine(conn: socket.socket) -> bool:
     return reply.op == OpCode.OK
 
 
-# Reaguje tylko na ZMIANĘ zdrowia (old -> new), żeby nie zasypywać Central co sekundę
-# tą samą wiadomością. None = silnika jeszcze nie było. Zwraca nowy stan.
-def update_health(old: bool | None, new: bool, central: CentralLink) -> bool:
+# Reaguje tylko na ZMIANĘ zdrowia (stary stan w central.healthy), żeby nie zasypywać
+# Central co sekundę tą samą wiadomością.
+def update_health(new: bool, central: CentralLink) -> None:
     """Act only when the health CHANGES. None = no engine seen yet."""
+    old = central.healthy
     if new and old is not True:  # first OK ever, or OK after a fault
         print("[WM_WS_M] engine OK" if old is None else "[WM_WS_M] RECOVERED: engine OK again")
         central.report_health(True)  # Central marks us AVAILABLE
     elif not new and old is not False:
         print("[WM_WS_M] LEAK detected!")
         central.report_health(False)
-    return new
 
 
-# Obsługuje jedno połączenie silnika: wysyła IDENTIFY#<ws_id>#<lokalizacja> (silnik
-# dowiaduje się, kim jest), potem co 1 s check_engine + update_health. Gdy silnik się
-# rozłączy albo przestanie odpowiadać, zgłasza LEAK i zwraca ostatni stan zdrowia.
-def watch_engine(conn: socket.socket, healthy: bool | None, central: CentralLink) -> bool:
+# Rozmowa z podłączonym silnikiem: IDENTIFY#<ws_id>#<lokalizacja> (silnik dowiaduje się,
+# kim jest), potem co 1 s check_engine + update_health. Gdy silnik się rozłączy albo
+# przestanie odpowiadać, zgłasza LEAK i wraca.
+def watch_engine(conn: socket.socket, central: CentralLink) -> None:
     """Tell the engine who it is, then health-check it every second
     until its connection breaks."""
+    try:
+        send(conn, Message(OpCode.IDENTIFY, [central.ws_id, central.location]))
+        recv(conn)  # the engine's OK
+        while True:
+            update_health(check_engine(conn), central)
+            time.sleep(HEALTH_INTERVAL)
+    except (ConnectionError, TimeoutError, ValueError) as e:
+        print(f"[WM_WS_M] engine not responding correctly ({e})")
+        update_health(False, central)
+
+
+# Ciało wątku jednego połączenia silnika. Jeśli inny silnik już jest podłączony,
+# odsyła mu KO i zamyka połączenie. Blok finally zawsze zwalnia miejsce, więc
+# zrestartowany silnik może się podłączyć ponownie.
+def handle_engine(conn: socket.socket, addr: tuple, slot: EngineSlot,
+                  central: CentralLink) -> None:
+    """Runs in its own thread for the whole life of one engine connection."""
     with conn:
+        if not slot.take(addr):
+            print(f"[WM_WS_M] refused engine from {addr}: engine {slot.addr} is connected")
+            try:
+                send(conn, Message(OpCode.KO, ["another engine is connected"]))
+            except (OSError, ValueError):
+                pass  # it may already be gone; we close the connection anyway
+            return
         try:
-            send(conn, Message(OpCode.IDENTIFY, [central.ws_id, central.location]))
-            recv(conn)  # the engine's OK
-            while True:
-                ok = check_engine(conn)
-                healthy = update_health(healthy, ok, central)
-                time.sleep(HEALTH_INTERVAL)
-        except (ConnectionError, TimeoutError, ValueError) as e:
-            print(f"[WM_WS_M] engine not responding correctly ({e})")
-            return update_health(healthy, False, central)
+            print(f"[WM_WS_M] engine connected from {addr}")
+            watch_engine(conn, central)
+        finally:
+            slot.release()
 
 
-# Start monitora: argumenty (port dla silnika, adres Central, ID stacji), połączenie
-# z Central (czeka, aż Central wstanie), wątek heartbeat, potem serwer gniazd dla
-# silnika – obsługuje jeden naraz, a po jego utracie czeka na kolejny.
+# Wątek menu z klawiatury. Bez terminala (kontener bez -it) input() rzuca EOFError
+# i wątek po prostu się kończy – reszta monitora działa dalej.
+def keyboard_loop(central: CentralLink, slot: EngineSlot) -> None:
+    """Runs in its own thread: the monitor's local menu."""
+    print(MENU)
+    while True:
+        try:
+            choice = input().strip().lower()
+        except EOFError:
+            return
+        if choice == "s":
+            health = {None: "unknown", True: "OK", False: "KO (LEAK)"}[central.healthy]
+            print(f"[WM_WS_M] station {central.ws_id} ({central.location}): "
+                  f"Central {'connected' if central.connected.is_set() else 'NOT reachable'}, "
+                  f"engine {slot.addr or 'not connected'}, health {health}")
+        else:
+            print(MENU)
+
+
+# Start monitora: argumenty (port dla silnika, adres Central, ID stacji), pierwsze
+# połączenie z Central (czeka, aż Central wstanie), wątek Central i wątek menu,
+# a wątek główny przyjmuje silniki – każdy w nowym wątku (jak server.serve w Central).
 def run() -> None:
     parser = argparse.ArgumentParser(prog="WM_WS_M")
     parser.add_argument("port", type=int, help="port of the socket server for WM_WS_E")
@@ -158,21 +225,24 @@ def run() -> None:
     args = parser.parse_args()
 
     central = CentralLink(args.central, args.ws_id)
-    central.connect()  # waits until Central is up
-    threading.Thread(target=central.heartbeat_loop, daemon=True).start()
+    central.connect(exit_if_rejected=True)  # waits until Central is up
+    threading.Thread(target=central.run, daemon=True).start()
+
+    slot = EngineSlot()
+    threading.Thread(target=keyboard_loop, args=(central, slot), daemon=True).start()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("0.0.0.0", args.port))
     server.listen()
+    print(f"[WM_WS_M] station {args.ws_id}: waiting for engines on port {args.port}")
 
-    healthy = None
     while True:
-        print(f"[WM_WS_M] station {args.ws_id}: waiting for engine on port {args.port}")
         conn, addr = server.accept()
         conn.settimeout(HEALTH_TIMEOUT)
-        print(f"[WM_WS_M] engine connected from {addr}")
-        healthy = watch_engine(conn, healthy, central)
+        threading.Thread(
+            target=handle_engine, args=(conn, addr, slot, central), daemon=True
+        ).start()
 
 
 # Funkcja uruchamiana komendą WM_WS_M; Ctrl+C kończy program z komunikatem.
