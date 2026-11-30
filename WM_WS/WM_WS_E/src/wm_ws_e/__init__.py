@@ -18,13 +18,14 @@ from wm_common.messages import Message, OpCode, recv, send
 # Wspólny stan wątków silnika. threading.Event to bezpieczna wątkowo flaga
 # (set/clear/is_set/wait): fault = awaria z menu "f", stop_watering = przerwij podlewanie,
 # out_of_service = zablokowany przez Central (BLOCK, aż do ACTIVATE).
-# ws_id i lokalizację ustawia monitor wiadomością IDENTIFY.
+# ws_id, lokalizację i region ustawia monitor wiadomością IDENTIFY.
 class EngineState:
     """Everything the engine's threads share."""
 
     def __init__(self) -> None:
         self.ws_id: str | None = None  # set once by the monitor (IDENTIFY)
         self.location: str | None = None
+        self.region: str | None = None  # the station's region (F2b: our Kafka partition)
         self.fault = threading.Event()  # menu "f": simulated fault (answer KO)
         self.stop_watering = threading.Event()  # menu "s": end the irrigation now
         self.out_of_service = threading.Event()  # Central's BLOCK (until ACTIVATE)
@@ -37,7 +38,8 @@ MENU = ("[WM_WS_E] menu: w <operator_id> <seconds> = water (e.g. w OP1 30), "
 
 
 # Menu "w OP1 30": silnik prosi Central o podlewanie dokładnie tak jak FO
-# (IRRIGATION_REQUEST w wm.requests). Jeśli Central się zgodzi, przyśle zwykły START.
+# (IRRIGATION_REQUEST w wm.requests, z regionem stacji – operator musi być z tego regionu).
+# Jeśli Central się zgodzi, przyśle zwykły START.
 def request_watering(producer: Producer, me: EngineState, words: list[str]) -> None:
     """Menu "w OP1 30": ask Central for an irrigation, exactly like the FO app does.
     Central checks it and, if authorized, sends us a normal START."""
@@ -53,7 +55,7 @@ def request_watering(producer: Producer, me: EngineState, words: list[str]) -> N
     request_id = km.new_request_id()
     km.publish(producer, km.REQUESTS, me.ws_id, km.MsgType.IRRIGATION_REQUEST,
                request_id=request_id, operator_id=operator_id,
-               ws_id=me.ws_id, duration=duration)
+               ws_id=me.ws_id, duration=duration, region=me.region)
     print(f"[WM_WS_E] request {request_id} sent to Central: {duration} s for {operator_id}")
 
 
@@ -169,7 +171,7 @@ def command_loop(consumer: Consumer, producer: Producer, me: EngineState,
         consumer.close()
 
 
-# Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id i lokalizację, odpowiada OK;
+# Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id, lokalizację i region, odpowiada OK;
 # HEALTH -> OK albo KO (gdy jest awaria); KO od monitora = odmowa (inny silnik jest już
 # podłączony) -> ConnectionError i ponowna próba za 3 s. Działa, aż monitor się rozłączy.
 def monitor_loop(sock: socket.socket, me: EngineState) -> None:
@@ -177,8 +179,8 @@ def monitor_loop(sock: socket.socket, me: EngineState) -> None:
     while True:
         msg = recv(sock)
         if msg.op == OpCode.IDENTIFY:
-            me.ws_id, me.location = msg.fields
-            print(f"[WM_WS_E] I am station {me.ws_id} ({me.location})")
+            me.ws_id, me.location, me.region = msg.fields
+            print(f"[WM_WS_E] I am station {me.ws_id} ({me.location}, region {me.region})")
             send(sock, Message(OpCode.OK))
         elif msg.op == OpCode.HEALTH:
             send(sock, Message(OpCode.KO if me.fault.is_set() else OpCode.OK))

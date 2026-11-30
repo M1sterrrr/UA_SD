@@ -4,4 +4,5 @@
 # kafka_msgs.py – tematy Kafki, typy wiadomości JSON, tworzenie producentów i konsumentów
 # states.py     – stany stacji (AVAILABLE, WATERING, LEAK, OUT_OF_SERVICE, DISCONNECTED)
 # cli.py        – zamiana argumentu "host:port" na krotkę
+# regions.py    – regiony miasta (NORTE, CENTRO, SUR)
 # Ten plik celowo jest pusty: wystarczy, że istnieje, żeby katalog był pakietem Pythona.

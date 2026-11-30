@@ -18,15 +18,18 @@ HELP = (
 
 
 # Komenda "start": Central nie uruchamia stacji bezpośrednio – publikuje zwykłą prośbę
-# IRRIGATION_REQUEST w wm.requests (tak jak FO). Odbiera ją jego własny wątek
-# kafka_handler.consume i sprawdza jak każdą inną (stacja musi być AVAILABLE).
-def start(producer: Producer, ws_id: str, duration: int) -> str:
+# IRRIGATION_REQUEST w wm.requests (tak jak FO), z regionem tej stacji. Odbiera ją jego
+# własny wątek kafka_handler.consume i sprawdza jak każdą inną (stacja musi być AVAILABLE).
+def start(table: StationTable, producer: Producer, ws_id: str, duration: int) -> str:
     """Behave exactly like an operator: send a normal IRRIGATION_REQUEST, which our own
     Kafka thread then checks like any other (the station must be AVAILABLE)."""
+    region = table.region_of(ws_id)
+    if region is None:
+        return f"{ws_id}: can't start (unknown station)"
     request_id = km.new_request_id()
     km.publish(producer, km.REQUESTS, ws_id, km.MsgType.IRRIGATION_REQUEST,
                request_id=request_id, operator_id=ADMIN_OPERATOR,
-               ws_id=ws_id, duration=duration)
+               ws_id=ws_id, duration=duration, region=region)
     return f"{ws_id}: irrigation request {request_id} sent"
 
 
@@ -65,7 +68,7 @@ def run_command(line: str, table: StationTable, producer: Producer) -> list[str]
     targets = table.ids() if args[0].lower() == "all" else [args[0]]
 
     if cmd == "start" and len(args) == 2 and args[1].isdigit():
-        return [start(producer, ws_id, int(args[1])) for ws_id in targets]
+        return [start(table, producer, ws_id, int(args[1])) for ws_id in targets]
     if cmd == "block" and len(args) == 1:
         return [block(table, producer, ws_id) for ws_id in targets]
     if cmd == "activate" and len(args) == 1:

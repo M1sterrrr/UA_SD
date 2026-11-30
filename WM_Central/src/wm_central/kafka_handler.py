@@ -51,13 +51,18 @@ def notify(producer: Producer, msg: dict, status: km.Status, reason: str = "") -
 
 
 # Sprawdzenia, które nie potrzebują tabeli stacji: znany operator (albo "CENTRAL"
-# z komendy admina) i dodatni całkowity czas. Zwraca powód odmowy albo None.
+# z komendy admina) z regionu, z którego przyszła prośba, i dodatni całkowity czas.
+# Zwraca powód odmowy albo None.
 def check_request(msg: dict, db_conn: sqlite3.Connection) -> str | None:
     """Checks that don't need the station table. Returns why the request
     must be denied, or None if it can go ahead."""
     operator_id = msg["operator_id"]
-    if operator_id != admin.ADMIN_OPERATOR and db.get_operator(db_conn, operator_id) is None:
-        return "unknown operator"
+    if operator_id != admin.ADMIN_OPERATOR:
+        operator = db.get_operator(db_conn, operator_id)
+        if operator is None:
+            return "unknown operator"
+        if operator["region"] != msg["region"]:
+            return f"operator {operator_id} works in region {operator['region']}"
     duration = msg["duration"]
     if not isinstance(duration, int) or duration <= 0:
         return "invalid duration"
@@ -65,7 +70,7 @@ def check_request(msg: dict, db_conn: sqlite3.Connection) -> str | None:
 
 
 # Pełna obsługa IRRIGATION_REQUEST: 1) RECEIVED do operatora, 2) check_request,
-# 3) table.reserve (stacja musi być AVAILABLE; staje się WATERING), 4) przy odmowie
+# 3) table.reserve (stacja z regionu prośby, AVAILABLE; staje się WATERING), 4) przy odmowie
 # DENIED z powodem, przy zgodzie START do silnika (wm.ws.commands) i AUTHORIZED
 # do operatora. Wynik trafia też na dashboard (remember).
 def handle_request(
@@ -74,13 +79,13 @@ def handle_request(
     rid = msg["request_id"]
     print(
         f"[WM_Central] request {rid}: operator {msg['operator_id']} "
-        f"wants {msg['ws_id']} for {msg['duration']} s"
+        f"({msg['region']}) wants {msg['ws_id']} for {msg['duration']} s"
     )
     notify(producer, msg, km.Status.RECEIVED)
 
     # reserve() runs only if the other checks passed ("or" stops at the first reason)
     reason = check_request(msg, db_conn) or table.reserve(
-        msg["ws_id"], rid, msg["operator_id"]
+        msg["ws_id"], rid, msg["operator_id"], msg["region"]
     )
     if reason:
         print(f"[WM_Central] request {rid} DENIED: {reason}")

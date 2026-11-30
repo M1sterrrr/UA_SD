@@ -17,7 +17,7 @@ If an engine cannot start (fault), it answers START with FINISHED (reason LEAK) 
 
 Every message value is a JSON object with a "type" field, e.g.
     {"type": "IRRIGATION_REQUEST", "request_id": "a1b2", "operator_id": "OP1",
-     "ws_id": "WS2", "duration": 30}
+     "ws_id": "WS2", "duration": 30, "region": "NORTE"}
 
 Consumers only care about LIVE messages: each run joins a brand-new consumer group
 that starts at the end of the topic, so old commands are never replayed.
@@ -47,7 +47,7 @@ FO_NOTIFICATIONS = "wm.fo.notifications"
 # (np. kafka_handler.consume w Central, handle_command w silniku, pętle w FO).
 class MsgType(StrEnum):
     # wm.requests
-    IRRIGATION_REQUEST = "IRRIGATION_REQUEST"  # request_id, operator_id, ws_id, duration
+    IRRIGATION_REQUEST = "IRRIGATION_REQUEST"  # request_id, operator_id, ws_id, duration, region
     # wm.ws.commands
     START = "START"                            # ws_id, request_id, operator_id, duration
     STOP = "STOP"                              # ws_id, reason
@@ -58,7 +58,7 @@ class MsgType(StrEnum):
     FINISHED = "FINISHED"                      # ws_id, request_id, volume, duration, reason
     # wm.fo.notifications
     REQUEST_STATUS = "REQUEST_STATUS"          # request_id, operator_id, ws_id, status, reason
-    STATIONS = "STATIONS"                      # stations: [{id, location, state}, ...]
+    STATIONS = "STATIONS"                      # stations: [{id, location, region, state}, ...]
 
 
 # Etapy odpowiedzi Central na prośbę: RECEIVED -> AUTHORIZED albo DENIED.

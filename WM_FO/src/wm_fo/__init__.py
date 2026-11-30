@@ -9,6 +9,7 @@ from confluent_kafka import Consumer, Producer
 
 from wm_common import kafka_msgs as km
 from wm_common.cli import host_port
+from wm_common.regions import REGIONS
 
 ANSWER_TIMEOUT = 10.0  # seconds to wait for Central's verdict
 SILENCE_TIMEOUT = 5.0  # seconds without telemetry before we stop watching
@@ -66,14 +67,15 @@ def follow_irrigation(consumer: Consumer, request_id: str) -> None:
 
 
 # Jedno podlewanie od początku do końca: nowe request_id -> publish IRRIGATION_REQUEST
-# -> wait_for_verdict -> (jeśli zgoda) follow_irrigation. Wołana z run_file i run_interactive.
-def run_request(producer: Producer, consumer: Consumer, operator_id: str,
+# (z regionem operatora) -> wait_for_verdict -> (jeśli zgoda) follow_irrigation.
+# Wołana z run_file i run_interactive.
+def run_request(producer: Producer, consumer: Consumer, operator_id: str, region: str,
                 ws_id: str, duration: int) -> None:
     """One irrigation from start to end: request, verdict, telemetry, summary."""
     request_id = km.new_request_id()
     km.publish(producer, km.REQUESTS, ws_id, km.MsgType.IRRIGATION_REQUEST,
                request_id=request_id, operator_id=operator_id,
-               ws_id=ws_id, duration=duration)
+               ws_id=ws_id, duration=duration, region=region)
     print(f"[WM_FO] request {request_id} sent: {ws_id} for {duration} s")
     if wait_for_verdict(consumer, request_id):
         follow_irrigation(consumer, request_id)
@@ -106,8 +108,9 @@ def catch_up(consumer: Consumer, operator_id: str) -> None:
 
 
 # Czyta wiadomości przez ~3 s i zapamiętuje OSTATNIĄ listę STATIONS (Central rozsyła ją
-# co 2 s w broadcast_stations), potem wypisuje stacje i oznacza dostępne.
-def show_stations(consumer: Consumer) -> None:
+# co 2 s w broadcast_stations), potem wypisuje wszystkie stacje i oznacza te dostępne
+# w regionie operatora (tylko o nie może prosić).
+def show_stations(consumer: Consumer, region: str) -> None:
     """Print the newest station list Central has broadcast."""
     stations = None
     deadline = time.monotonic() + STATIONS_WAIT
@@ -120,8 +123,9 @@ def show_stations(consumer: Consumer) -> None:
         return
     print("[WM_FO] stations:")
     for s in stations:
-        mark = "  <- available" if s["state"] == "AVAILABLE" else ""
-        print(f"[WM_FO]   {s['id']:<5} {s['state']:<15} {s['location']}{mark}")
+        usable = s["state"] == "AVAILABLE" and s["region"] == region
+        mark = "  <- available" if usable else ""
+        print(f"[WM_FO]   {s['id']:<5} {s['region']:<7} {s['state']:<15} {s['location']}{mark}")
 
 
 # "WS2 30" -> ("WS2", 30). Zły format -> ValueError (łapią go wywołujący).
@@ -133,7 +137,8 @@ def parse_request(line: str) -> tuple[str, int]:
 
 # Tryb plikowy: każda linia "<ws_id> <sekundy>" to jedna prośba (puste linie i # pomijane).
 # Prośby idą po kolei przez run_request, z przerwą 4 s między nimi (wymóg z PDF).
-def run_file(path: str, producer: Producer, consumer: Consumer, operator_id: str) -> None:
+def run_file(path: str, producer: Producer, consumer: Consumer, operator_id: str,
+             region: str) -> None:
     """Every line "<ws_id> <seconds>" is one request; blank lines and # comments skipped."""
     with open(path, encoding="utf-8") as f:
         lines = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
@@ -145,7 +150,7 @@ def run_file(path: str, producer: Producer, consumer: Consumer, operator_id: str
             print(f"[WM_FO] line {i}: {line!r} is not '<ws_id> <seconds>', skipped")
             continue
         print(f"[WM_FO] --- request {i}/{len(lines)} ---")
-        run_request(producer, consumer, operator_id, ws_id, duration)
+        run_request(producer, consumer, operator_id, region, ws_id, duration)
         if i < len(lines):
             print(f"[WM_FO] waiting {FILE_PAUSE:.0f} s before the next request")
             time.sleep(FILE_PAUSE)
@@ -153,27 +158,30 @@ def run_file(path: str, producer: Producer, consumer: Consumer, operator_id: str
 
 
 # Tryb interaktywny: "WS2 30" = prośba, "list" = lista stacji, pusta linia = koniec.
-def run_interactive(producer: Producer, consumer: Consumer, operator_id: str) -> None:
+def run_interactive(producer: Producer, consumer: Consumer, operator_id: str,
+                    region: str) -> None:
     print("[WM_FO] type: <ws_id> <seconds> (e.g. WS2 30), list, or an empty line to quit")
     while line := input("[WM_FO] > ").strip():
         if line == "list":
-            show_stations(consumer)
+            show_stations(consumer, region)
             continue
         try:
             ws_id, duration = parse_request(line)
         except ValueError:
             print("[WM_FO] expected: <ws_id> <seconds>, or list")
             continue
-        run_request(producer, consumer, operator_id, ws_id, duration)
+        run_request(producer, consumer, operator_id, region, ws_id, duration)
 
 
-# Start FO: argumenty (broker, ID operatora, opcjonalny plik), producent, TRWAŁY
+# Start FO: argumenty (broker, ID operatora, region, opcjonalny plik), producent, TRWAŁY
 # konsument "fo-<ID>" na wm.fo.notifications + wm.ws.events, potem catch_up,
 # lista stacji i tryb plikowy albo interaktywny. Na końcu zamyka konsumenta.
 def run() -> None:
     parser = argparse.ArgumentParser(prog="WM_FO")
     parser.add_argument("broker", type=host_port, help="Kafka bootstrap server HOST:PORT")
     parser.add_argument("operator_id", help="ID of this operator")
+    parser.add_argument("region", type=str.upper, choices=REGIONS,
+                        help="the operator's region (must match Central's database)")
     parser.add_argument("file", nargs="?", help="optional file with irrigation requests")
     args = parser.parse_args()
 
@@ -184,14 +192,14 @@ def run() -> None:
         args.broker, f"fo-{args.operator_id}", [km.FO_NOTIFICATIONS, km.WS_EVENTS],
         durable=True,
     )
-    print(f"[WM_FO] operator {args.operator_id}, Kafka at {args.broker}")
+    print(f"[WM_FO] operator {args.operator_id} ({args.region}), Kafka at {args.broker}")
     try:
         catch_up(consumer, args.operator_id)
-        show_stations(consumer)
+        show_stations(consumer, args.region)
         if args.file:
-            run_file(args.file, producer, consumer, args.operator_id)
+            run_file(args.file, producer, consumer, args.operator_id, args.region)
         else:
-            run_interactive(producer, consumer, args.operator_id)
+            run_interactive(producer, consumer, args.operator_id, args.region)
     finally:
         consumer.close()
 

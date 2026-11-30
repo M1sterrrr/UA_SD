@@ -110,7 +110,7 @@ services:
   fo:
     image: wm-fo
     build: { context: ., dockerfile: WM_FO/Dockerfile }
-    command: ["kafka:19092", "OP1"]
+    command: ["kafka:19092", "OP1", "NORTE"]
     profiles: [tools]
     depends_on:
       kafka: { condition: service_healthy }

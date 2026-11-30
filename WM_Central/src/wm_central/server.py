@@ -1,5 +1,5 @@
 # Serwer gniazd Central dla monitorów (WM_WS_M); każdy monitor dostaje własny wątek.
-# Przebieg połączenia: AUTH#<ws_id> -> sprawdzenie w bazie -> OK#<lokalizacja>,
+# Przebieg połączenia: AUTH#<ws_id> -> sprawdzenie w bazie -> OK#<lokalizacja>#<region>,
 # potem w pętli PING (co 2 s), LEAK albo RECOVERED. Cisza dłuższa niż 6 s
 # = monitor zniknął -> stacja DISCONNECTED.
 """CENTRAL's socket server: one thread per connected WM_WS_M."""
@@ -71,7 +71,7 @@ def handle_report(
 
 
 # Ciało wątku jednego monitora, od połączenia do rozłączenia: authenticate ->
-# table.connect (odrzuca drugi monitor z tym samym ID) -> OK#lokalizacja -> pętla
+# table.connect (odrzuca drugi monitor z tym samym ID) -> OK#lokalizacja#region -> pętla
 # recv / handle_report / send. Blok finally zawsze ustawia DISCONNECTED, gdy połączenie
 # się skończy (rozłączenie, błąd albo timeout).
 def handle_monitor(
@@ -84,16 +84,17 @@ def handle_monitor(
             station = authenticate(conn)
             if station is None:
                 return
-            ws_id, location = station["id"], station["location"]
+            ws_id, location, region = station["id"], station["location"], station["region"]
 
-            if not table.connect(ws_id, location):
+            if not table.connect(ws_id, location, region):
                 print(f"[WM_Central] REJECTED {ws_id}: already connected")
                 send(conn, Message(OpCode.KO, ["already connected"]))
                 return
 
             try:  # from here on the station is marked connected in the table
-                send(conn, Message(OpCode.OK, [location]))
-                print(f"[WM_Central] station {ws_id} ({location}) authenticated")
+                # the monitor passes both on to its engine (IDENTIFY)
+                send(conn, Message(OpCode.OK, [location, region]))
+                print(f"[WM_Central] station {ws_id} ({location}, {region}) authenticated")
                 conn.settimeout(MONITOR_TIMEOUT)  # silence this long = monitor is gone
                 while True:
                     msg = recv(conn)

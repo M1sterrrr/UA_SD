@@ -10,13 +10,14 @@ from dataclasses import dataclass
 from wm_common.states import WSState
 
 
-# Dane jednej stacji: stałe (id, lokalizacja) i zmienne (stan, bieżąca prośba, przepływ,
+# Dane jednej stacji: stałe (id, lokalizacja, region) i zmienne (stan, bieżąca prośba, przepływ,
 # objętość, flaga blokady). blocked to rozkaz Central, niezależny od zdrowia stacji:
 # zablokowana stacja po naprawie pokazuje OUT_OF_SERVICE, a nie AVAILABLE.
 @dataclass
 class Station:
     id: str
     location: str
+    region: str
     state: WSState = WSState.DISCONNECTED
     request_id: str | None = None   # the irrigation it is serving (WATERING only)
     operator_id: str | None = None
@@ -36,12 +37,12 @@ class StationTable:
     def __init__(self, rows: list[sqlite3.Row]) -> None:
         self._lock = threading.Lock()
         # PDF step 1: known from the DB, but DISCONNECTED until they connect
-        self._stations = {r["id"]: Station(r["id"], r["location"]) for r in rows}
+        self._stations = {r["id"]: Station(r["id"], r["location"], r["region"]) for r in rows}
 
     # Wołana przez server.handle_monitor po udanym AUTH. Stacja startuje jako LEAK
     # (silnik jeszcze nie potwierdził zdrowia); monitor potem wyśle RECOVERED -> AVAILABLE.
     # False, gdy stacja ma już połączony monitor. Blokada (blocked) przetrwa ponowne połączenie.
-    def connect(self, ws_id: str, location: str) -> bool:
+    def connect(self, ws_id: str, location: str, region: str) -> bool:
         """Mark a station as connected. False if it is already connected.
         It starts as LEAK: its engine has not answered yet. The monitor sends
         RECOVERED once the engine's first health check is OK."""
@@ -50,20 +51,24 @@ class StationTable:
             if current is not None and current.state != WSState.DISCONNECTED:
                 return False
             blocked = current.blocked if current else False  # a block survives reconnects
-            self._stations[ws_id] = Station(ws_id, location, WSState.LEAK, blocked=blocked)
+            self._stations[ws_id] = Station(ws_id, location, region, WSState.LEAK,
+                                            blocked=blocked)
         self.print_table()
         return True
 
     # Sprawdza i rezerwuje stację w JEDNYM kroku pod blokadą (AVAILABLE -> WATERING),
-    # więc dwie prośby naraz nie dostaną tej samej stacji. Wołana z
-    # kafka_handler.handle_request. Zwraca powód odmowy albo None.
-    def reserve(self, ws_id: str, request_id: str, operator_id: str) -> str | None:
+    # więc dwie prośby naraz nie dostaną tej samej stacji. Stacja musi leżeć w regionie
+    # proszącego. Wołana z kafka_handler.handle_request. Zwraca powód odmowy albo None.
+    def reserve(self, ws_id: str, request_id: str, operator_id: str,
+                region: str) -> str | None:
         """Check AND claim in one locked step: AVAILABLE -> WATERING.
         Returns why the station can't be used, or None if it is now ours."""
         with self._lock:
             station = self._stations.get(ws_id)
             if station is None:
                 return "unknown station"
+            if station.region != region:
+                return f"station is in region {station.region}, not {region}"
             if station.state != WSState.AVAILABLE:
                 return f"station is {station.state}"
             station.state = WSState.WATERING
@@ -145,17 +150,24 @@ class StationTable:
         self.print_table()
         return None
 
+    # Region stacji albo None, gdy jej nie znamy. Używa go admin.start (prośba Central
+    # niesie region stacji, której dotyczy).
+    def region_of(self, ws_id: str) -> str | None:
+        with self._lock:
+            station = self._stations.get(ws_id)
+            return station.region if station else None
+
     # Posortowane ID wszystkich stacji – admin.run_command używa ich dla celu "all".
     def ids(self) -> list[str]:
         with self._lock:
             return sorted(self._stations)
 
-    # Publiczne dane stacji (id, lokalizacja, stan) do wiadomości STATIONS, którą
+    # Publiczne dane stacji (id, lokalizacja, region, stan) do wiadomości STATIONS, którą
     # kafka_handler.broadcast_stations wysyła operatorom (komenda "list" w FO).
     def snapshot(self) -> list[dict]:
         """A copy of every station's public info, safe to send to other apps."""
         with self._lock:
-            return [{"id": s.id, "location": s.location, "state": s.state}
+            return [{"id": s.id, "location": s.location, "region": s.region, "state": s.state}
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]
 
     # Pełne dane stacji (z operatorem, przepływem, objętością) dla dashboardu
@@ -163,7 +175,7 @@ class StationTable:
     def details(self) -> list[dict]:
         """Everything about every station, for Central's own dashboard."""
         with self._lock:
-            return [{"id": s.id, "location": s.location, "state": s.state,
+            return [{"id": s.id, "location": s.location, "region": s.region, "state": s.state,
                      "operator_id": s.operator_id, "request_id": s.request_id,
                      "flow": s.flow, "volume": s.volume}
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]
@@ -171,7 +183,7 @@ class StationTable:
     # Wypisuje tabelę stacji w terminalu Central – wołana po każdej zmianie stanu.
     def print_table(self) -> None:
         with self._lock:
-            lines = [f"[WM_Central]   {s.id:<5} {s.state:<15} {s.location}"
+            lines = [f"[WM_Central]   {s.id:<5} {s.region:<7} {s.state:<15} {s.location}"
                      + (f"  [request {s.request_id} by {s.operator_id}]"
                         if s.state == WSState.WATERING else "")
                      for s in sorted(self._stations.values(), key=lambda s: s.id)]

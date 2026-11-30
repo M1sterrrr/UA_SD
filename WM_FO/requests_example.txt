@@ -1,6 +1,7 @@
 # Przykładowy plik próśb dla FO: każda linia "<ws_id> <sekundy>" to jedno podlewanie; linie z # są pomijane.
 # WM_FO requests file: one irrigation per line, "<ws_id> <seconds>"
-# Run: uv run WM_FO localhost:9092 OP1 WM_FO/requests_example.txt
+# Run: uv run WM_FO localhost:9092 OP1 NORTE WM_FO/requests_example.txt
+# (WS1 and WS2 are in NORTE; WS3 is in CENTRO, so OP1 is denied it)
 WS2 3
 WS3 5
 WS2 2

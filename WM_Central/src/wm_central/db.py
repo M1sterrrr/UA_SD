@@ -1,4 +1,5 @@
-# Trwałe dane Central w SQLite: tabela stacji (id, lokalizacja) i operatorów (id, nazwa).
+# Trwałe dane Central w SQLite: tabela stacji (id, lokalizacja, region) i operatorów
+# (id, nazwa, region).
 # Tylko Central korzysta z bazy. Ścieżkę pliku zmienia zmienna WM_DB_PATH (w Dockerze:
 # /data/wm_central.db na wolumenie). Stan "na żywo" (WATERING, LEAK, ...) NIE jest
 # w bazie – trzyma go w pamięci StationTable (stations.py).
@@ -11,16 +12,20 @@ DB_PATH = os.environ.get("WM_DB_PATH", "wm_central.db")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stations (
     id       TEXT PRIMARY KEY,
-    location TEXT NOT NULL
+    location TEXT NOT NULL,
+    region   TEXT NOT NULL      -- one of wm_common.regions.REGIONS
 );
 CREATE TABLE IF NOT EXISTS operators (
-    id   TEXT PRIMARY KEY,
-    name TEXT NOT NULL
+    id     TEXT PRIMARY KEY,
+    name   TEXT NOT NULL,
+    region TEXT NOT NULL        -- an operator only works in their own region
 );
 """
 
 
-# Otwiera (lub tworzy) plik bazy i tworzy tabele, jeśli ich nie ma. Każdy wątek otwiera
+# Otwiera (lub tworzy) plik bazy i tworzy tabele, jeśli ich nie ma. CREATE TABLE IF NOT
+# EXISTS nie zmienia istniejącej tabeli, więc baza sprzed regionów (bez kolumny region)
+# kończy program czytelnym komunikatem zamiast dziwnego błędu później. Każdy wątek otwiera
 # własne połączenie (obiektów sqlite3 nie wolno dzielić między wątkami): run()
 # w __init__.py, server.authenticate, kafka_handler.consume, seed.main.
 def connect(path: str = DB_PATH) -> sqlite3.Connection:
@@ -28,19 +33,25 @@ def connect(path: str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row  # rows behave like dicts: row["location"]
     conn.executescript(SCHEMA)
+    columns = [row["name"] for row in conn.execute("PRAGMA table_info(stations)")]
+    if "region" not in columns:
+        raise SystemExit(f"[WM_Central] {path} is an old database without regions: "
+                         "delete it (docker compose down -v) and start again")
     return conn
 
 
 # Dodaje stację (INSERT). Powtórzone ID -> sqlite3.IntegrityError. Używana przez seed.py.
-def add_station(conn: sqlite3.Connection, ws_id: str, location: str) -> None:
+def add_station(conn: sqlite3.Connection, ws_id: str, location: str, region: str) -> None:
     with conn:  # transaction: commit on success, rollback on error
-        conn.execute("INSERT INTO stations (id, location) VALUES (?, ?)", (ws_id, location))
+        conn.execute("INSERT INTO stations (id, location, region) VALUES (?, ?, ?)",
+                     (ws_id, location, region))
 
 
 # Dodaje operatora (INSERT). Używana przez seed.py.
-def add_operator(conn: sqlite3.Connection, op_id: str, name: str) -> None:
+def add_operator(conn: sqlite3.Connection, op_id: str, name: str, region: str) -> None:
     with conn:
-        conn.execute("INSERT INTO operators (id, name) VALUES (?, ?)", (op_id, name))
+        conn.execute("INSERT INTO operators (id, name, region) VALUES (?, ?, ?)",
+                     (op_id, name, region))
 
 
 # Wiersz stacji albo None. server.authenticate sprawdza nią, czy monitor podał

@@ -17,6 +17,10 @@ Author: Dawid Kałucki
 
 Station states: `AVAILABLE`, `WATERING`, `LEAK`, `OUT_OF_SERVICE`, `DISCONNECTED`.
 
+Regions: `NORTE`, `CENTRO`, `SUR`. Every station and operator belongs to one (database);
+an operator may only water stations in their own region. Sample data: WS1–WS2 and OP1 in
+NORTE, WS3–WS4 and OP2 in CENTRO, WS5–WS6 and OP3 in SUR.
+
 ## Protocols
 
 **Sockets** (`wm_common/protocol.py`, `wm_common/messages.py`): every message is framed as
@@ -41,7 +45,7 @@ Requirements: Docker. For running without containers also [uv](https://docs.astr
 ```bash
 docker compose up -d --build                 # Kafka, Central, stations WS2 and WS3
 docker compose run --rm fo                   # an operator (OP1), interactive
-docker compose run --rm fo kafka:19092 OP1 WM_FO/requests_example.txt   # from a file
+docker compose run --rm fo kafka:19092 OP1 NORTE WM_FO/requests_example.txt   # from a file
 docker compose attach engine-ws2             # engine menu: w / s / f  (leave: Ctrl+P Ctrl+Q)
 docker compose down                          # stop (the database volume is kept)
 ```
@@ -57,7 +61,7 @@ uv run python -m wm_central.seed             # create and fill wm_central.db
 uv run WM_Central 5500 localhost:9092        # each in its own terminal
 uv run WM_WS_M    6001 localhost:5500 WS2
 uv run WM_WS_E    localhost:9092 localhost:6001
-uv run WM_FO      localhost:9092 OP1 [requests_file]
+uv run WM_FO      localhost:9092 OP1 NORTE [requests_file]
 ```
 
 ### Command-line arguments
@@ -67,7 +71,7 @@ uv run WM_FO      localhost:9092 OP1 [requests_file]
 | WM_Central | `<socket_port> <kafka_host:port> [--http-port N]` (default `$PORT` or 8080) |
 | WM_WS_M | `<engine_port> <central_host:port> <ws_id>` |
 | WM_WS_E | `<kafka_host:port> <monitor_host:port>` |
-| WM_FO | `<kafka_host:port> <operator_id> [requests_file]` |
+| WM_FO | `<kafka_host:port> <operator_id> <region> [requests_file]` |
 
 Requests file: one `<ws_id> <seconds>` per line; blank lines and `#` comments are skipped.
 

@@ -36,12 +36,13 @@ class CentralLink:
         self.ws_id = ws_id
         self.sock: socket.socket | None = None
         self.location = ""
+        self.region = ""
         self.connected = threading.Event()  # set while Central has accepted us
         self.healthy: bool | None = None    # last engine health we know (None = no engine yet)
         self.health_changed = threading.Event()  # "healthy changed, tell Central"
 
     # Łączy się z Central i wysyła AUTH#<ws_id>, ponawiając co 3 s, aż Central odpowie
-    # OK#<lokalizacja>. Odmowa przy pierwszym starcie (np. nieznana stacja) kończy
+    # OK#<lokalizacja>#<region>. Odmowa przy pierwszym starcie (np. nieznana stacja) kończy
     # program – ponawianie nic nie da. Później (ponowne łączenie w wątku) tylko ponawiamy:
     # sys.exit() w wątku zakończyłby sam wątek, a nie program.
     def connect(self, exit_if_rejected: bool) -> None:
@@ -68,9 +69,10 @@ class CentralLink:
             time.sleep(RETRY_DELAY)
 
         sock.settimeout(AUTH_TIMEOUT)  # every later answer from Central must be quick too
-        self.sock, self.location = sock, reply.fields[0]
+        self.sock = sock
+        self.location, self.region = reply.fields
         self.connected.set()
-        print(f"[WM_WS_M] authenticated with Central, location: {self.location}")
+        print(f"[WM_WS_M] authenticated with Central: {self.location}, region {self.region}")
         if self.healthy is not None:  # Central starts us as LEAK: send our real health
             self.health_changed.set()
 
@@ -157,14 +159,15 @@ def update_health(new: bool, central: CentralLink) -> None:
         central.report_health(False)
 
 
-# Rozmowa z podłączonym silnikiem: IDENTIFY#<ws_id>#<lokalizacja> (silnik dowiaduje się,
+# Rozmowa z podłączonym silnikiem: IDENTIFY#<ws_id>#<lokalizacja>#<region> (silnik dowiaduje się,
 # kim jest), potem co 1 s check_engine + update_health. Gdy silnik się rozłączy albo
 # przestanie odpowiadać, zgłasza LEAK i wraca.
 def watch_engine(conn: socket.socket, central: CentralLink) -> None:
     """Tell the engine who it is, then health-check it every second
     until its connection breaks."""
     try:
-        send(conn, Message(OpCode.IDENTIFY, [central.ws_id, central.location]))
+        send(conn, Message(OpCode.IDENTIFY,
+                           [central.ws_id, central.location, central.region]))
         recv(conn)  # the engine's OK
         while True:
             update_health(check_engine(conn), central)
@@ -207,7 +210,7 @@ def keyboard_loop(central: CentralLink, slot: EngineSlot) -> None:
             return
         if choice == "s":
             health = {None: "unknown", True: "OK", False: "KO (LEAK)"}[central.healthy]
-            print(f"[WM_WS_M] station {central.ws_id} ({central.location}): "
+            print(f"[WM_WS_M] station {central.ws_id} ({central.location}, {central.region}): "
                   f"Central {'connected' if central.connected.is_set() else 'NOT reachable'}, "
                   f"engine {slot.addr or 'not connected'}, health {health}")
         else:
