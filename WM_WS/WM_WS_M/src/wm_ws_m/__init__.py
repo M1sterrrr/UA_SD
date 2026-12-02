@@ -11,7 +11,7 @@ import threading
 import time
 
 from wm_common.cli import host_port
-from wm_common.messages import Message, OpCode, recv, send
+from wm_common.messages import CENTRAL_DOWN, CENTRAL_UP, Message, OpCode, recv, send
 
 HEALTH_INTERVAL = 1.0  # seconds between health checks (PDF: every second)
 HEALTH_TIMEOUT = 3.0   # seconds without an answer before we consider the engine dead
@@ -137,11 +137,14 @@ class EngineSlot:
             self.addr = None
 
 
-# Jedno sprawdzenie zdrowia: HEALTH do silnika; True gdy odpowie OK, False gdy KO.
-# Brak odpowiedzi w 3 s -> TimeoutError (łapany w watch_engine).
-def check_engine(conn: socket.socket) -> bool:
-    """Ask the engine "are you OK?". True if it answers OK, False if KO."""
-    send(conn, Message(OpCode.HEALTH))
+# Jedno sprawdzenie zdrowia: HEALTH#UP albo HEALTH#DOWN do silnika (czy mamy teraz
+# połączenie z Central – stan, nie zdarzenie, więc silnik zawsze zna aktualny);
+# True gdy odpowie OK, False gdy KO. Brak odpowiedzi w 3 s -> TimeoutError.
+def check_engine(conn: socket.socket, central: CentralLink) -> bool:
+    """Ask the engine "are you OK?", telling it whether Central is reachable.
+    True if it answers OK, False if KO."""
+    status = CENTRAL_UP if central.connected.is_set() else CENTRAL_DOWN
+    send(conn, Message(OpCode.HEALTH, [status]))
     reply = recv(conn)
     return reply.op == OpCode.OK
 
@@ -159,9 +162,9 @@ def update_health(new: bool, central: CentralLink) -> None:
         central.report_health(False)
 
 
-# Rozmowa z podłączonym silnikiem: IDENTIFY#<ws_id>#<lokalizacja>#<region> (silnik dowiaduje się,
-# kim jest), potem co 1 s check_engine + update_health. Gdy silnik się rozłączy albo
-# przestanie odpowiadać, zgłasza LEAK i wraca.
+# Rozmowa z podłączonym silnikiem: IDENTIFY#<ws_id>#<lokalizacja>#<region> (silnik
+# dowiaduje się, kim jest), potem co 1 s check_engine (z informacją o Central)
+# + update_health. Gdy silnik się rozłączy albo przestanie odpowiadać, zgłasza LEAK i wraca.
 def watch_engine(conn: socket.socket, central: CentralLink) -> None:
     """Tell the engine who it is, then health-check it every second
     until its connection breaks."""
@@ -170,7 +173,7 @@ def watch_engine(conn: socket.socket, central: CentralLink) -> None:
                            [central.ws_id, central.location, central.region]))
         recv(conn)  # the engine's OK
         while True:
-            update_health(check_engine(conn), central)
+            update_health(check_engine(conn, central), central)
             time.sleep(HEALTH_INTERVAL)
     except (ConnectionError, TimeoutError, ValueError) as e:
         print(f"[WM_WS_M] engine not responding correctly ({e})")

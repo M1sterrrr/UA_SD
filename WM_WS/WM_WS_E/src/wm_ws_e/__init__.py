@@ -13,14 +13,15 @@ from confluent_kafka import Consumer, KafkaException, Producer
 
 from wm_common import kafka_msgs as km
 from wm_common.cli import host_port
-from wm_common.messages import Message, OpCode, recv, send
+from wm_common.messages import CENTRAL_DOWN, Message, OpCode, recv, send
 
 
 # Wspólny stan wątków silnika. threading.Event to bezpieczna wątkowo flaga
 # (set/clear/is_set/wait): fault = awaria z menu "f", stop_watering = przerwij podlewanie,
 # out_of_service = zablokowany przez Central (BLOCK, aż do ACTIVATE), listening = wątek
-# Kafki czyta już partycję naszego regionu.
-# ws_id, lokalizację i region ustawia monitor wiadomością IDENTIFY.
+# Kafki czyta już partycję naszego regionu, supervised = monitor jest podłączony.
+# ws_id, lokalizację i region ustawia monitor wiadomością IDENTIFY, a central_up
+# (czy monitor ma połączenie z Central) – każdą wiadomością HEALTH.
 class EngineState:
     """Everything the engine's threads share."""
 
@@ -32,6 +33,8 @@ class EngineState:
         self.stop_watering = threading.Event()  # menu "s": end the irrigation now
         self.out_of_service = threading.Event()  # Central's BLOCK (until ACTIVATE)
         self.listening = threading.Event()  # our region's Kafka partition is assigned
+        self.supervised = threading.Event()  # a monitor is connected and has identified us
+        self.central_up: bool | None = None  # per the monitor; None = unknown (no monitor)
 
 
 RETRY_DELAY = 3.0  # seconds between attempts to reach the monitor
@@ -52,6 +55,12 @@ def request_watering(producer: Producer, me: EngineState, words: list[str]) -> N
         duration = int(seconds)
     except ValueError:
         print("[WM_WS_E] usage: w <operator_id> <seconds>")
+        return
+    if not me.supervised.is_set():  # PDF: without a monitor the WS is faulty
+        print("[WM_WS_E] FAULTY: no monitor connected, no irrigations possible")
+        return
+    if me.central_up is False:  # PDF: no new requests while Central is down
+        print("[WM_WS_E] Unable to connect to WM_Central: request not sent")
         return
     if me.ws_id is None or me.region is None:
         print("[WM_WS_E] not identified by the monitor yet, try again in a moment")
@@ -130,6 +139,8 @@ def water(producer: Producer, msg: dict, me: EngineState) -> None:
                ws_id=ws_id, request_id=rid, operator_id=op, volume=round(volume, 2),
                duration=elapsed, reason=reason)
     print(f"[WM_WS_E] VALVE CLOSED ({reason}): {volume:.2f} L in {elapsed} s")
+    if me.central_up is False:  # PDF: finish the watering, then stop until Central is back
+        print("[WM_WS_E] Unable to connect to WM_Central: no new irrigations until it is back")
 
 
 # Reakcja na jedną wiadomość Kafki dla naszej stacji: START -> nowy wątek water(),
@@ -189,10 +200,25 @@ def command_loop(consumer: Consumer, producer: Producer, me: EngineState,
         consumer.close()
 
 
+# Wołana przy każdym HEALTH: zapamiętuje, czy monitor ma połączenie z Central,
+# i wypisuje komunikat tylko przy ZMIANIE (HEALTH przychodzi co sekundę).
+# Trwającego podlewania nie przerywa – tak każe PDF: stacja kończy, co zaczęła.
+def update_central(me: EngineState, up: bool) -> None:
+    """Remember whether Central is reachable; print only when that changes."""
+    if up == me.central_up:
+        return
+    if not up:
+        print("[WM_WS_E] Unable to connect to WM_Central: a running irrigation will "
+              "finish, no new ones until Central is back")
+    elif me.central_up is False:
+        print("[WM_WS_E] WM_Central reachable again: irrigations possible")
+    me.central_up = up
+
+
 # Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id, lokalizację i region, czeka
 # (max 2 s), aż wątek Kafki zacznie czytać partycję regionu, i odpowiada OK – dzięki
 # temu monitor zgłosi nas jako zdrowych dopiero, gdy START na pewno do nas dotrze;
-# HEALTH -> OK albo KO (gdy jest awaria); KO od monitora = odmowa (inny silnik jest już
+# HEALTH#<UP|DOWN> -> update_central, potem OK albo KO (gdy jest awaria); KO od monitora = odmowa (inny silnik jest już
 # podłączony) -> ConnectionError i ponowna próba za 3 s. Działa, aż monitor się rozłączy.
 def monitor_loop(sock: socket.socket, me: EngineState) -> None:
     """Answer the monitor's IDENTIFY and HEALTH requests until it disconnects."""
@@ -204,10 +230,12 @@ def monitor_loop(sock: socket.socket, me: EngineState) -> None:
                 me.listening.clear()  # a new region: the Kafka thread must switch partition
             me.ws_id, me.location, me.region = ws_id, location, region
             print(f"[WM_WS_E] I am station {me.ws_id} ({me.location}, region {me.region})")
+            me.supervised.set()
             if not me.listening.wait(LISTEN_TIMEOUT):
                 print("[WM_WS_E] not listening on Kafka yet, Central's commands may be missed")
             send(sock, Message(OpCode.OK))
         elif msg.op == OpCode.HEALTH:
+            update_central(me, msg.fields != [CENTRAL_DOWN])
             send(sock, Message(OpCode.KO if me.fault.is_set() else OpCode.OK))
         elif msg.op == OpCode.KO:  # the monitor refuses us (another engine is connected)
             raise ConnectionError(f"monitor refused us: {', '.join(msg.fields)}")
@@ -250,9 +278,12 @@ def run() -> None:
                 monitor_loop(sock, me)
             except ConnectionError as e:
                 print(f"[WM_WS_E] lost the monitor ({e}), reconnecting")
+                print("[WM_WS_E] FAULTY: no irrigations until a monitor is back")
                 me.stop_watering.set()  # nobody supervises us now: close the valve
             finally:
                 sock.close()
+                me.supervised.clear()
+                me.central_up = None  # we can only know it through a monitor
     finally:
         stop.set()  # never close the consumer here: the Kafka thread may be inside poll()
         kafka_thread.join(timeout=3)

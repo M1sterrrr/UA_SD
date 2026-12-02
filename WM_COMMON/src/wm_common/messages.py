@@ -11,6 +11,11 @@ from wm_common.protocol import recv_msg, send_msg
 
 SEPARATOR = "#"
 
+# Pole wiadomości HEALTH: monitor przy okazji co sekundę mówi silnikowi, czy ma
+# połączenie z Central (silnik nie ma do Central własnego gniazda, więc sam tego nie wie).
+CENTRAL_UP = "UP"
+CENTRAL_DOWN = "DOWN"
+
 
 # Wszystkie operacje przesyłane gniazdami; komentarze obok mówią, kto do kogo wysyła.
 # Każda wiadomość dostaje odpowiedź OK albo KO (wzorzec zapytanie–odpowiedź).
@@ -24,7 +29,7 @@ class OpCode(StrEnum):
     PING = "PING"            # PING#<ws_id>          "still alive" (heartbeat every few s)
     # WM_WS_M -> WM_WS_E
     IDENTIFY = "IDENTIFY"    # IDENTIFY#<ws_id>#<location>#<region>   "this is who you are"
-    HEALTH = "HEALTH"        # HEALTH                "are you OK?"
+    HEALTH = "HEALTH"        # HEALTH#<UP|DOWN>      "are you OK? (and: is Central reachable)"
     # Replies (any direction)
     OK = "OK"                # OK[#<info>]
     KO = "KO"                # KO[#<reason>]
