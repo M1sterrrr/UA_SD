@@ -54,6 +54,7 @@ REPORT_STATES = {
 # Jeśli awaria (LEAK) przyszła w trakcie podlewania, wysyła przez Kafkę STOP do
 # silnika (wm.ws.commands), żeby na pewno zamknął zawór, i odpina prośbę od stacji
 # (table.interrupt) – wróci do niej, jeśli zrestartowany silnik ją wznowi (RESUMED).
+# Operator, który zlecił podlewanie, dostaje INTERRUPTED (wm.fo.notifications).
 def handle_report(
     msg: Message, ws_id: str, table: StationTable, producer: Producer
 ) -> Message:
@@ -69,8 +70,14 @@ def handle_report(
         km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.STOP,
                    ws_id=ws_id, reason=km.EndReason.LEAK)
         interrupted = table.interrupt(ws_id)
-        rid = interrupted[0] if interrupted else "?"
-        print(f"[WM_Central] {ws_id} failed while watering {rid}: STOP sent")
+        if interrupted is not None:
+            rid, operator_id = interrupted
+            # tell the operator, so they don't just see the telemetry stop
+            km.publish(producer, km.FO_NOTIFICATIONS, region, operator_id,
+                       km.MsgType.INTERRUPTED, ws_id=ws_id, request_id=rid,
+                       operator_id=operator_id)
+            print(f"[WM_Central] {ws_id} failed while watering {rid}: STOP sent, "
+                  f"{operator_id} informed")
     return Message(OpCode.OK)
 
 

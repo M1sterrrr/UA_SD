@@ -24,6 +24,9 @@ CENTRAL_TIMEOUT = 5.0  # no station list for this long (it comes every 2 s) = Ce
 # it dies the telemetry and the station list stop TOGETHER: this must be longer than
 # CENTRAL_TIMEOUT, so that we blame Central (not the station) in that case.
 SILENCE_TIMEOUT = CENTRAL_TIMEOUT + 3.0
+# after INTERRUPTED (the station failed while watering): how long we wait for its engine
+# to come back and continue the watering (RESUMED) before we stop watching
+RESUME_WAIT = 30.0
 
 
 # Skrzynka odbiorcza FO. Konsumenta Kafki dotyka TYLKO wątek run() (jeden właściciel, jak
@@ -31,8 +34,8 @@ SILENCE_TIMEOUT = CENTRAL_TIMEOUT + 3.0
 # zauważyć, że Central zamilkł – dlatego pilnuje tego wątek Kafki:
 # - STATIONS: zapamiętuje listę i czas; to sygnał życia Central (co 2 s),
 # - wiadomość o prośbie, którą wątek główny śledzi (follow) -> kolejka `messages`,
-# - FINISHED naszej prośby, której nikt już nie śledzi -> wypisuje od razu (spóźniony
-#   wynik, np. po awarii Central), żeby nie zginął.
+# - FINISHED / INTERRUPTED / RESUMED naszej prośby, której nikt już nie śledzi ->
+#   wypisuje od razu (spóźniony wynik, np. po awarii Central albo stacji), żeby nie zginął.
 class Inbox:
     """Owns the Kafka consumer; tells the main thread about our requests
     and keeps track of whether Central is alive."""
@@ -75,6 +78,12 @@ class Inbox:
         elif msg["type"] == km.MsgType.FINISHED:
             print(f"[WM_FO] result of {msg['request_id']} at {msg['ws_id']}: FINISHED "
                   f"({msg['reason']}): {msg['volume']} L in {msg['duration']} s")
+        elif msg["type"] == km.MsgType.INTERRUPTED:
+            print(f"[WM_FO] {msg['request_id']} at {msg['ws_id']}: INTERRUPTED "
+                  f"(the station failed)")
+        elif msg["type"] == km.MsgType.RESUMED:
+            print(f"[WM_FO] {msg['request_id']} at {msg['ws_id']}: RESUMED at "
+                  f"{msg['elapsed']}/{msg['duration']} s, the result will follow")
 
     # Ciało wątku Kafki: poll co 0,5 s, rozdział wiadomości i sprawdzenie, czy Central
     # nie milczy za długo (komunikat tylko przy ZMIANIE, jak w monitorze i silniku).
@@ -134,17 +143,28 @@ def wait_for_verdict(inbox: Inbox, request_id: str) -> bool:
 
 
 # Po zgodzie wypisuje TELEMETRY ze stacji (co 1 s), aż przyjdzie FINISHED
-# z podsumowaniem. 8 s ciszy = stacja padła, przestajemy czekać. Awaria Central też
-# kończy śledzenie: stacja podlewa dalej (PDF), a wynik wypisze Inbox, gdy przyjdzie.
+# z podsumowaniem. INTERRUPTED (stacja padła w trakcie) -> czekamy dłużej (RESUME_WAIT)
+# na RESUMED: zrestartowany silnik dokończy podlewanie, a telemetria popłynie dalej.
+# Cisza (8 s, albo 30 s po INTERRUPTED) kończy śledzenie. Awaria Central też: stacja
+# podlewa dalej (PDF). W obu przypadkach spóźniony wynik wypisze potem Inbox.
 def follow_irrigation(inbox: Inbox, request_id: str) -> None:
     """Print the station's telemetry for our request until it FINISHES
     (or goes quiet, if the station or Central died)."""
-    while msg := next_for_request(inbox, request_id, SILENCE_TIMEOUT):
+    wait = SILENCE_TIMEOUT  # how long a silence we accept before giving up
+    while msg := next_for_request(inbox, request_id, wait):
         if msg["type"] == km.MsgType.TELEMETRY:
             print(
                 f"[WM_FO] {msg['ws_id']}: {msg['flow']} L/min, "
                 f"{msg['volume']} L ({msg['elapsed']} s)"
             )
+        elif msg["type"] == km.MsgType.INTERRUPTED:
+            print(f"[WM_FO] {request_id}: {msg['ws_id']} failed while watering, waiting "
+                  f"up to {RESUME_WAIT:.0f} s for it to resume")
+            wait = RESUME_WAIT
+        elif msg["type"] == km.MsgType.RESUMED:
+            print(f"[WM_FO] {request_id}: {msg['ws_id']} RESUMED the watering at "
+                  f"{msg['elapsed']}/{msg['duration']} s ({msg['volume']} L so far)")
+            wait = SILENCE_TIMEOUT
         elif msg["type"] == km.MsgType.FINISHED:
             print(
                 f"[WM_FO] {request_id} FINISHED ({msg['reason']}): "
@@ -154,6 +174,9 @@ def follow_irrigation(inbox: Inbox, request_id: str) -> None:
     if inbox.central_up is False:
         print(f"[WM_FO] {request_id}: Unable to connect to WM_Central; the station "
               f"finishes the watering, its result will be shown when it arrives")
+    elif wait == RESUME_WAIT:
+        print(f"[WM_FO] {request_id}: the station did not resume within "
+              f"{RESUME_WAIT:.0f} s; its result will be shown if it does")
     else:
         print(f"[WM_FO] {request_id}: no news from the station for {SILENCE_TIMEOUT:.0f} s")
 
@@ -198,8 +221,12 @@ def catch_up(consumer: Consumer, operator_id: str) -> dict[str, str]:
         if msg.get("operator_id") != operator_id:
             continue
         rid = msg["request_id"]
-        if msg["type"] == km.MsgType.TELEMETRY or msg.get("status") == km.Status.AUTHORIZED:
+        if (msg["type"] in (km.MsgType.TELEMETRY, km.MsgType.RESUMED)
+                or msg.get("status") == km.Status.AUTHORIZED):
             running[rid] = msg["ws_id"]
+        elif msg["type"] == km.MsgType.INTERRUPTED:
+            print(f"[WM_FO] while you were away: {rid} at {msg['ws_id']} was INTERRUPTED "
+                  f"(the station failed)")
         elif msg["type"] == km.MsgType.FINISHED:
             running.pop(rid, None)
             print(f"[WM_FO] while you were away: {rid} at {msg['ws_id']} FINISHED "

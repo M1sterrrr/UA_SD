@@ -10,7 +10,8 @@ Topic                Key          Producer           Consumer    Message types
 -------------------  -----------  -----------------  ----------  --------------------------------
 wm.fo.requests       operator_id  WM_FO, Central(*)  WM_Central  IRRIGATION_REQUEST
 wm.fo.notifications  operator_id  WM_Central         WM_FO       REQUEST_STATUS, STATIONS,
-                                                                 TELEMETRY, FINISHED (relayed)
+                                                                 INTERRUPTED, TELEMETRY,
+                                                                 FINISHED, RESUMED (relayed)
 wm.ws.commands       ws_id        WM_Central         WM_WS_E     START, STOP, BLOCK, ACTIVATE,
                                                                  REQUEST_STATUS
 wm.ws.events         ws_id        WM_WS_E            WM_Central  TELEMETRY, FINISHED, RESUMED,
@@ -70,6 +71,8 @@ class MsgType(StrEnum):
     FINISHED = "FINISHED"  # ws_id, request_id, operator_id, volume, duration, reason
     # engine restarted and continues an irrigation it had saved before it went down
     RESUMED = "RESUMED"  # ws_id, request_id, operator_id, duration, elapsed, volume
+    # wm.fo.notifications: the station failed while watering; it may still be RESUMED
+    INTERRUPTED = "INTERRUPTED"  # ws_id, request_id, operator_id
     # wm.fo.notifications, wm.ws.commands (answer to the menu "w")
     REQUEST_STATUS = (
         "REQUEST_STATUS"  # request_id, operator_id, ws_id, region, status, reason
