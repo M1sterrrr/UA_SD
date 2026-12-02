@@ -42,3 +42,4 @@ Ive added regions for our watering stations, show me all the exact places where 
 
 for the region thing in the pdf, kafka needs one partition per region. if i just put the region in the message key, does kafka put it on the right partition, or do i have to pick the partition number myself when producing
 
+in modules which dont have it yet, implement a central health check and add messages which correspond to the current state
