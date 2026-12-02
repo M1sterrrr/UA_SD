@@ -90,6 +90,22 @@ class StationTable:
             station.flow, station.volume = flow, volume
             return True
 
+    # Po restarcie Central: telemetria podlewania zatwierdzonego PRZED restartem (jest
+    # w bazie). Stacja dostępna (AVAILABLE) znowu staje się WATERING, żeby Central nie
+    # dał jej drugiego podlewania. True, gdy coś zmieniła.
+    def adopt(self, ws_id: str, request_id: str, operator_id: str) -> bool:
+        """An irrigation authorized before a restart is still running: mark the station
+        as WATERING again. False if the station is not AVAILABLE."""
+        with self._lock:
+            station = self._stations.get(ws_id)
+            if station is None or station.state != WSState.AVAILABLE:
+                return False
+            station.state = WSState.WATERING
+            station.request_id = request_id
+            station.operator_id = operator_id
+        self.print_table()
+        return True
+
     # Koniec podlewania (FINISHED, przez kafka_handler.handle_finished):
     # WATERING -> AVAILABLE, albo -> LEAK, gdy powodem była awaria.
     def finish(self, ws_id: str, request_id: str, leaked: bool) -> bool:

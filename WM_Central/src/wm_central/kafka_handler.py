@@ -3,7 +3,8 @@
 # REQUEST_STATUS tam, skąd przyszły (FO -> wm.fo.notifications, silnik -> wm.ws.commands),
 # wysyła START do silnika w wm.ws.commands, a TELEMETRY i FINISHED przekazuje operatorowi
 # (FO nie czyta tematów stacji). Drugi wątek, broadcast_stations(), co 2 s rozsyła listę
-# stacji. Każda wiadomość idzie do partycji swojego regionu.
+# stacji. Każda wiadomość idzie do partycji swojego regionu. Grupa konsumenta jest trwała:
+# po restarcie Central najpierw czyta to, co przegapił (np. FINISHED wysłany w czasie awarii).
 """CENTRAL's Kafka side: answers irrigation requests and follows station telemetry."""
 
 import sqlite3
@@ -18,6 +19,10 @@ from wm_common import kafka_msgs as km
 from wm_common.regions import REGIONS
 
 RETRY_DELAY = 3.0  # seconds between attempts to reach Kafka
+# A request older than this was sent while Central was down. Nobody waits for its answer
+# any more (the FO gives up after 10 s), and the PDF says no new requests are accepted
+# while Central is down, so it is denied, not started late.
+REQUEST_MAX_AGE = 10.0
 
 # Ostatnie 10 próśb z werdyktem – tabela "Activation requests" na dashboardzie.
 # The last activation requests and their verdicts, shown on the dashboard.
@@ -61,12 +66,14 @@ def notify(producer: Producer, msg: dict, origin: str, status: km.Status,
     )
 
 
-# Sprawdzenia, które nie potrzebują tabeli stacji: znany operator (albo "CENTRAL"
-# z komendy admina) z regionu, z którego przyszła prośba, i dodatni całkowity czas.
-# Zwraca powód odmowy albo None.
-def check_request(msg: dict, db_conn: sqlite3.Connection) -> str | None:
+# Sprawdzenia, które nie potrzebują tabeli stacji: prośba nie jest stara (wysłana, gdy
+# Central nie działał), znany operator (albo "CENTRAL" z komendy admina) z regionu,
+# z którego przyszła prośba, i dodatni całkowity czas. Zwraca powód odmowy albo None.
+def check_request(msg: dict, age: float, db_conn: sqlite3.Connection) -> str | None:
     """Checks that don't need the station table. Returns why the request
     must be denied, or None if it can go ahead."""
+    if age > REQUEST_MAX_AGE:
+        return f"sent {age:.0f} s ago, while Central was down"
     operator_id = msg["operator_id"]
     if operator_id != admin.ADMIN_OPERATOR:
         operator = db.get_operator(db_conn, operator_id)
@@ -82,11 +89,12 @@ def check_request(msg: dict, db_conn: sqlite3.Connection) -> str | None:
 
 # Pełna obsługa IRRIGATION_REQUEST: 1) RECEIVED do operatora, 2) check_request,
 # 3) table.reserve (stacja z regionu prośby, AVAILABLE; staje się WATERING), 4) przy odmowie
-# DENIED z powodem, przy zgodzie START do silnika (wm.ws.commands) i AUTHORIZED
-# do proszącego. Wynik trafia też na dashboard (remember). `origin` = temat, z którego
-# przyszła prośba (decyduje, gdzie idą odpowiedzi).
+# DENIED z powodem, przy zgodzie zapis w bazie (irrigations), START do silnika
+# (wm.ws.commands) i AUTHORIZED do proszącego. Wynik trafia też na dashboard (remember).
+# `origin` = temat, z którego przyszła prośba (decyduje, gdzie idą odpowiedzi),
+# `age` = ile sekund temu ją wysłano.
 def handle_request(
-    msg: dict, origin: str, table: StationTable, db_conn: sqlite3.Connection,
+    msg: dict, origin: str, age: float, table: StationTable, db_conn: sqlite3.Connection,
     producer: Producer
 ) -> None:
     rid = msg["request_id"]
@@ -97,7 +105,7 @@ def handle_request(
     notify(producer, msg, origin, km.Status.RECEIVED)
 
     # reserve() runs only if the other checks passed ("or" stops at the first reason)
-    reason = check_request(msg, db_conn) or table.reserve(
+    reason = check_request(msg, age, db_conn) or table.reserve(
         msg["ws_id"], rid, msg["operator_id"], msg["region"]
     )
     if reason:
@@ -106,7 +114,9 @@ def handle_request(
         remember(msg, f"DENIED: {reason}")
         return
 
-    # the station is reserved (so it is in msg["region"]): tell its engine to start
+    # the station is reserved (so it is in msg["region"]): remember the irrigation
+    # (it must survive a restart of Central) and tell the engine to start
+    db.add_irrigation(db_conn, rid, msg["ws_id"], msg["operator_id"], msg["duration"])
     km.publish(
         producer,
         km.WS_COMMANDS,
@@ -135,24 +145,43 @@ def relay_to_operator(msg: dict, table: StationTable, producer: Producer) -> Non
                **fields)
 
 
+# Czy podlewanie `request_id` na stacji `ws_id` wciąż trwa według bazy? Tabela stacji
+# w pamięci po restarcie Central jest pusta, a baza pamięta podlewania sprzed restartu.
+def running_in_db(db_conn: sqlite3.Connection, request_id: str, ws_id: str) -> bool:
+    row = db.get_irrigation(db_conn, request_id)
+    return row is not None and row["ws_id"] == ws_id and row["reason"] is None
+
+
 # TELEMETRY od silnika (co 1 s podczas podlewania): zapisuje przepływ i objętość
 # w tabeli (widać je na dashboardzie), wypisuje je w terminalu i przekazuje operatorowi.
-def handle_telemetry(msg: dict, table: StationTable, producer: Producer) -> None:
-    if table.set_telemetry(msg["ws_id"], msg["request_id"], msg["flow"], msg["volume"]):
-        print(
-            f"[WM_Central] {msg['ws_id']} watering: {msg['flow']} L/min, "
-            f"{msg['volume']} L ({msg['elapsed']} s)"
-        )
-        relay_to_operator(msg, table, producer)
+# Gdy tabela nie zna tej prośby, a baza mówi, że trwa (zatwierdzona przed restartem
+# Central), stacja wraca do stanu WATERING (adopt).
+def handle_telemetry(msg: dict, table: StationTable, db_conn: sqlite3.Connection,
+                     producer: Producer) -> None:
+    ws_id, rid = msg["ws_id"], msg["request_id"]
+    if not table.set_telemetry(ws_id, rid, msg["flow"], msg["volume"]):
+        if not running_in_db(db_conn, rid, ws_id):
+            return  # a late message from an irrigation that has ended
+        if table.adopt(ws_id, rid, msg["operator_id"]):
+            print(f"[WM_Central] {ws_id} is still watering {rid} (authorized before a restart)")
+            table.set_telemetry(ws_id, rid, msg["flow"], msg["volume"])
+    print(f"[WM_Central] {ws_id} watering: {msg['flow']} L/min, "
+          f"{msg['volume']} L ({msg['elapsed']} s)")
+    relay_to_operator(msg, table, producer)
 
 
-# FINISHED od silnika: zwalnia stację w tabeli (AVAILABLE, albo LEAK przy powodzie LEAK)
-# i przekazuje podsumowanie operatorowi.
-def handle_finished(msg: dict, table: StationTable, producer: Producer) -> None:
+# FINISHED od silnika: zapisuje wynik w bazie, zwalnia stację w tabeli (AVAILABLE, albo
+# LEAK przy powodzie LEAK) i przekazuje podsumowanie operatorowi. O tym, czy to ważny
+# FINISHED, decyduje baza (podlewanie trwało) – działa to też po restarcie Central,
+# gdy tabela w pamięci już nic o tym podlewaniu nie wie.
+def handle_finished(msg: dict, table: StationTable, db_conn: sqlite3.Connection,
+                    producer: Producer) -> None:
+    rid = msg["request_id"]
     leaked = msg["reason"] == km.EndReason.LEAK
-    if table.finish(msg["ws_id"], msg["request_id"], leaked):
+    table.finish(msg["ws_id"], rid, leaked)  # False after a restart: the table forgot it
+    if db.finish_irrigation(db_conn, rid, msg["reason"], msg["volume"]):
         print(
-            f"[WM_Central] {msg['ws_id']} finished request {msg['request_id']} "
+            f"[WM_Central] {msg['ws_id']} finished request {rid} "
             f"({msg['reason']}): {msg['volume']} L in {msg['duration']} s"
         )
         relay_to_operator(msg, table, producer)
@@ -190,13 +219,15 @@ def wait_for_topics(broker: tuple[str, int]) -> None:
 
 # Tworzy konsumenta Kafki dla Central i ponawia co 3 s, dopóki Kafka nie odpowie
 # (np. broker jeszcze się uruchamia). Bez tego wątek by umarł, a Central byłby "głuchy".
+# Trwała grupa "central": po restarcie dostajemy najpierw wiadomości z czasu awarii.
 def connect_consumer(broker: tuple[str, int]) -> Consumer:
     """Kafka may still be starting (or be unreachable for a while): keep trying,
     like the monitor does with Central. Without this the thread would die and
     Central would keep running deaf to every request."""
     while True:
         try:
-            return km.make_consumer(broker, "central", [km.FO_REQUESTS, km.WS_EVENTS])
+            return km.make_consumer(broker, "central", [km.FO_REQUESTS, km.WS_EVENTS],
+                                    durable=True)
         except (ConnectionError, KafkaException) as e:
             print(f"[WM_Central] Kafka not reachable ({e}), retrying in {RETRY_DELAY:.0f} s")
             time.sleep(RETRY_DELAY)
@@ -216,14 +247,15 @@ def consume(broker: tuple[str, int], table: StationTable, producer: Producer) ->
             received = km.poll_with_topic(consumer)
             if received is None:
                 continue
-            topic, msg = received
+            msg = received.msg
             try:
                 if msg["type"] == km.MsgType.IRRIGATION_REQUEST:
-                    handle_request(msg, topic, table, db_conn, producer)
+                    handle_request(msg, received.topic, received.age, table, db_conn,
+                                   producer)
                 elif msg["type"] == km.MsgType.TELEMETRY:
-                    handle_telemetry(msg, table, producer)
+                    handle_telemetry(msg, table, db_conn, producer)
                 elif msg["type"] == km.MsgType.FINISHED:
-                    handle_finished(msg, table, producer)
+                    handle_finished(msg, table, db_conn, producer)
             except (KeyError, ValueError) as e:  # a missing field, or an unknown region
                 print(f"[WM_Central] ignoring incomplete message ({e!r})")
     finally:

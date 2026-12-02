@@ -32,6 +32,7 @@ import json
 import time
 import uuid
 from enum import StrEnum
+from typing import NamedTuple
 
 from confluent_kafka import (
     Consumer,
@@ -138,15 +139,21 @@ def publish(
     producer.flush()
 
 
-# Czeka max `timeout` s na następną wiadomość; zwraca (temat, wiadomość) albo None.
+# Jedna odebrana wiadomość: temat, treść i wiek (ile sekund temu została wysłana).
+class Received(NamedTuple):
+    topic: str
+    msg: dict
+    age: float  # seconds since the producer sent it (Kafka stores the send time)
+
+
+# Czeka max `timeout` s na następną wiadomość; zwraca Received albo None.
 # Temat jest potrzebny Central: prośba z wm.fo.requests (od FO) dostaje odpowiedź
-# gdzie indziej niż prośba z wm.ws.events (z menu silnika). Błędy Kafki i "śmieci"
+# gdzie indziej niż prośba z wm.ws.events (z menu silnika). Wiek też: po restarcie
+# Central czyta zaległości i stare prośby musi odrzucić. Błędy Kafki i "śmieci"
 # są pomijane, więc pętle wywołujące nie muszą ich obsługiwać.
-def poll_with_topic(
-    consumer: Consumer, timeout: float = 1.0
-) -> tuple[str, dict] | None:
-    """Wait up to `timeout` s for the next message. Returns (topic, message), or None
-    if nothing arrived (empty, Kafka errors and garbage messages are skipped too)."""
+def poll_with_topic(consumer: Consumer, timeout: float = 1.0) -> Received | None:
+    """Wait up to `timeout` s for the next message. Returns it with its topic and age,
+    or None if nothing arrived (empty, Kafka errors and garbage messages are skipped too)."""
     raw = consumer.poll(timeout)
     if raw is None or raw.error():
         return None
@@ -154,16 +161,20 @@ def poll_with_topic(
     if value is None or topic is None:
         return None
     try:
-        return topic, decode(value)
+        msg = decode(value)
     except (ValueError, KeyError) as e:
         print(f"[kafka] ignoring bad message ({e!r})")
         return None
+    # timestamp() = (type, milliseconds); the producer sets it when sending
+    _, sent_ms = raw.timestamp()
+    age = max(0.0, time.time() - sent_ms / 1000) if sent_ms > 0 else 0.0
+    return Received(topic, msg, age)
 
 
-# To samo bez tematu – dla tych, którzy czytają jeden temat (FO, silnik).
+# Sama treść – dla tych, którzy czytają jeden temat (FO, silnik).
 def poll(consumer: Consumer, timeout: float = 1.0) -> dict | None:
     received = poll_with_topic(consumer, timeout)
-    return received[1] if received else None
+    return received.msg if received else None
 
 
 # Losowe 8-znakowe ID prośby. Każda odpowiedź (REQUEST_STATUS, START, TELEMETRY,
@@ -231,9 +242,9 @@ def ensure_topics(broker: tuple[str, int]) -> None:
 
 
 # Tworzy konsumenta (odbiorcę), jeszcze bez tematów. Najpierw upewnia się, że tematy
-# istnieją. durable=False (Central, silnik): nowa grupa przy każdym starcie, czyta tylko
-# wiadomości od teraz. durable=True (FO "fo-OP1"): stała grupa, Kafka pamięta pozycję
-# czytania, więc po restarcie FO dostaje to, co przegapił (catch_up).
+# istnieją. durable=False (silnik): nowa grupa przy każdym starcie, czyta tylko
+# wiadomości od teraz. durable=True (FO "fo-OP1", Central "central"): stała grupa, Kafka
+# pamięta pozycję czytania, więc po restarcie dostaje to, co przegapił.
 def new_consumer(broker: tuple[str, int], name: str, durable: bool = False) -> Consumer:
     """durable=False: a fresh group every run, it only sees messages produced from now on.
     durable=True: the group is always `name`, so Kafka remembers where we stopped
@@ -263,6 +274,7 @@ def new_consumer(broker: tuple[str, int], name: str, durable: bool = False) -> C
 # Central: konsument WSZYSTKICH partycji tematów (subscribe). Czeka, aż broker naprawdę
 # przydzieli partycje (inaczej pierwsze wiadomości mogłyby przepaść); po `timeout` s
 # rzuca ConnectionError (Central łapie go i ponawia w connect_consumer).
+# Wiadomość odebrana w trakcie czekania nie ginie: cofamy się do niej (seek).
 def make_consumer(
     broker: tuple[str, int],
     name: str,
@@ -281,7 +293,13 @@ def make_consumer(
         if time.monotonic() > deadline:
             consumer.close()  # the caller may retry: don't leak this one
             raise ConnectionError(f"Kafka at {host}:{port} did not assign {topics}")
-        consumer.poll(0.2)
+        raw = consumer.poll(0.2)
+        if raw is not None and not raw.error():
+            # the same poll() that assigned the partitions may already return the first
+            # message: rewind to it, so the caller's own poll() reads it instead of losing it
+            topic, partition, offset = raw.topic(), raw.partition(), raw.offset()
+            assert topic is not None and partition is not None and offset is not None
+            consumer.seek(TopicPartition(topic, partition, offset))
     if durable:
         # A brand-new group has no stored position yet: if we crashed before the first
         # auto-commit, the restart would jump to "latest" and skip what we missed.

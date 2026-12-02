@@ -1,5 +1,6 @@
-# Trwałe dane Central w SQLite: tabela stacji (id, lokalizacja, region) i operatorów
-# (id, nazwa, region).
+# Trwałe dane Central w SQLite: tabela stacji (id, lokalizacja, region), operatorów
+# (id, nazwa, region) i podlewań (każde zatwierdzone podlewanie i jego wynik – przetrwa
+# restart Central, więc spóźniony FINISHED wciąż trafi do operatora).
 # Tylko Central korzysta z bazy. Ścieżkę pliku zmienia zmienna WM_DB_PATH (w Dockerze:
 # /data/wm_central.db na wolumenie). Stan "na żywo" (WATERING, LEAK, ...) NIE jest
 # w bazie – trzyma go w pamięci StationTable (stations.py).
@@ -19,6 +20,16 @@ CREATE TABLE IF NOT EXISTS operators (
     id     TEXT PRIMARY KEY,
     name   TEXT NOT NULL,
     region TEXT NOT NULL        -- an operator only works in their own region
+);
+CREATE TABLE IF NOT EXISTS irrigations (
+    request_id  TEXT PRIMARY KEY,
+    ws_id       TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
+    duration    INTEGER NOT NULL,   -- seconds requested
+    started     TEXT NOT NULL,      -- when Central authorized it
+    reason      TEXT,               -- NULL while running; then TIME_LIMIT, STOPPED, ...
+    volume      REAL,               -- litres, once finished
+    finished    TEXT
 );
 """
 
@@ -70,3 +81,31 @@ def get_operator(conn: sqlite3.Connection, op_id: str) -> sqlite3.Row | None:
 # czy baza jest pusta (wtedy seed).
 def list_stations(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute("SELECT * FROM stations ORDER BY id").fetchall()
+
+
+# Zapisuje zatwierdzone podlewanie (jeszcze trwa: reason = NULL).
+# Wołana z kafka_handler.handle_request po AUTHORIZED.
+def add_irrigation(conn: sqlite3.Connection, request_id: str, ws_id: str,
+                   operator_id: str, duration: int) -> None:
+    with conn:
+        conn.execute("INSERT INTO irrigations (request_id, ws_id, operator_id, duration, "
+                     "started) VALUES (?, ?, ?, ?, datetime('now'))",
+                     (request_id, ws_id, operator_id, duration))
+
+
+# Wiersz podlewania albo None (nieznane request_id).
+def get_irrigation(conn: sqlite3.Connection, request_id: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM irrigations WHERE request_id = ?",
+                        (request_id,)).fetchone()
+
+
+# Zapisuje wynik podlewania. True tylko wtedy, gdy ono jeszcze trwało (reason IS NULL),
+# więc ten sam FINISHED nie zostanie obsłużony dwa razy.
+def finish_irrigation(conn: sqlite3.Connection, request_id: str, reason: str,
+                      volume: float) -> bool:
+    with conn:
+        cur = conn.execute("UPDATE irrigations SET reason = ?, volume = ?, "
+                           "finished = datetime('now') "
+                           "WHERE request_id = ? AND reason IS NULL",
+                           (reason, volume, request_id))
+    return cur.rowcount == 1
