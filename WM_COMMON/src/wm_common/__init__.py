@@ -5,4 +5,5 @@
 # states.py     – stany stacji (AVAILABLE, WATERING, LEAK, OUT_OF_SERVICE, DISCONNECTED)
 # cli.py        – zamiana argumentu "host:port" na krotkę
 # regions.py    – regiony miasta (NORTE, CENTRO, SUR)
+# crypto.py     – szyfrowanie symetryczne Fernet kanału Central <-> stacja (Release 2)
 # Ten plik celowo jest pusty: wystarczy, że istnieje, żeby katalog był pakietem Pythona.

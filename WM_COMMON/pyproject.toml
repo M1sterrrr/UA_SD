@@ -6,6 +6,7 @@ description = "Add your description here"
 requires-python = ">=3.12"
 dependencies = [
     "confluent-kafka>=2.16.0",
+    "cryptography>=44.0.0",  # Release 2: Fernet, the symmetric cipher of the Central <-> WS channel
 ]
 
 [build-system]
