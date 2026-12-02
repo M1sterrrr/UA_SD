@@ -90,21 +90,40 @@ class StationTable:
             station.flow, station.volume = flow, volume
             return True
 
-    # Po restarcie Central: telemetria podlewania zatwierdzonego PRZED restartem (jest
-    # w bazie). Stacja dostępna (AVAILABLE) znowu staje się WATERING, żeby Central nie
-    # dał jej drugiego podlewania. True, gdy coś zmieniła.
+    # Podlewanie, którego tabela nie zna, a które trwa według bazy, wraca do stacji:
+    # po restarcie Central (telemetria) albo po restarcie silnika (RESUMED). Stacja
+    # AVAILABLE od razu staje się WATERING; stacja LEAK (silnik wstał, ale monitor nie
+    # zgłosił jeszcze RECOVERED) tylko zapamiętuje prośbę, a WATERING ustawi set_state.
+    # Dzięki temu Central nie da podlewającej stacji drugiego podlewania. True, gdy przejęła.
     def adopt(self, ws_id: str, request_id: str, operator_id: str) -> bool:
-        """An irrigation authorized before a restart is still running: mark the station
-        as WATERING again. False if the station is not AVAILABLE."""
+        """A still-running irrigation that the table doesn't know: give it back to the
+        station. False if the station is busy with something else."""
         with self._lock:
             station = self._stations.get(ws_id)
-            if station is None or station.state != WSState.AVAILABLE:
+            if (station is None or station.request_id is not None
+                    or station.state not in (WSState.AVAILABLE, WSState.LEAK)):
                 return False
-            station.state = WSState.WATERING
+            if station.state == WSState.AVAILABLE:
+                station.state = WSState.WATERING
             station.request_id = request_id
             station.operator_id = operator_id
         self.print_table()
         return True
+
+    # Awaria (LEAK) w trakcie podlewania: stacja przestaje obsługiwać prośbę. W bazie
+    # podlewanie dalej trwa – jeśli silnik wstanie i je wznowi (RESUMED), adopt() je przywróci.
+    # Zwraca (request_id, operator_id) przerwanego podlewania albo None.
+    def interrupt(self, ws_id: str) -> tuple[str, str] | None:
+        """The station failed while watering: detach the irrigation from it."""
+        with self._lock:
+            station = self._stations.get(ws_id)
+            if station is None or station.request_id is None or station.operator_id is None:
+                return None
+            interrupted = (station.request_id, station.operator_id)
+            station.request_id = station.operator_id = None
+            station.flow = 0.0
+        self.print_table()
+        return interrupted
 
     # Koniec podlewania (FINISHED, przez kafka_handler.handle_finished):
     # WATERING -> AVAILABLE, albo -> LEAK, gdy powodem była awaria.
@@ -132,6 +151,8 @@ class StationTable:
             station = self._stations[ws_id]
             if state == WSState.AVAILABLE and station.blocked:
                 state = WSState.OUT_OF_SERVICE
+            elif state == WSState.AVAILABLE and station.request_id is not None:
+                state = WSState.WATERING  # healthy again with an adopted irrigation
             previous, station.state = station.state, state
         self.print_table()
         return previous

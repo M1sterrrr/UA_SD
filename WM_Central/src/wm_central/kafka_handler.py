@@ -170,6 +170,17 @@ def handle_telemetry(msg: dict, table: StationTable, db_conn: sqlite3.Connection
     relay_to_operator(msg, table, producer)
 
 
+# RESUMED od zrestartowanego silnika: jeśli to podlewanie wciąż trwa według bazy,
+# stacja znowu je obsługuje (adopt) – po RECOVERED będzie WATERING, nie AVAILABLE.
+def handle_resumed(msg: dict, table: StationTable, db_conn: sqlite3.Connection) -> None:
+    ws_id, rid = msg["ws_id"], msg["request_id"]
+    if not running_in_db(db_conn, rid, ws_id):
+        return  # already finished (or unknown): nothing to resume
+    table.adopt(ws_id, rid, msg["operator_id"])
+    print(f"[WM_Central] {ws_id} RESUMED request {rid} after an engine restart "
+          f"({msg['elapsed']}/{msg['duration']} s, {msg['volume']} L so far)")
+
+
 # FINISHED od silnika: zapisuje wynik w bazie, zwalnia stację w tabeli (AVAILABLE, albo
 # LEAK przy powodzie LEAK) i przekazuje podsumowanie operatorowi. O tym, czy to ważny
 # FINISHED, decyduje baza (podlewanie trwało) – działa to też po restarcie Central,
@@ -256,6 +267,8 @@ def consume(broker: tuple[str, int], table: StationTable, producer: Producer) ->
                     handle_telemetry(msg, table, db_conn, producer)
                 elif msg["type"] == km.MsgType.FINISHED:
                     handle_finished(msg, table, db_conn, producer)
+                elif msg["type"] == km.MsgType.RESUMED:
+                    handle_resumed(msg, table, db_conn)
             except (KeyError, ValueError) as e:  # a missing field, or an unknown region
                 print(f"[WM_Central] ignoring incomplete message ({e!r})")
     finally:

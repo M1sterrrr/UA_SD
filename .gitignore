@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 .env
 *.db
+wm_ws_e_*.json
 .ruff_cache/
 .pytest_cache/
 .claude/

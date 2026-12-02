@@ -2,8 +2,11 @@
 # swojego monitora (odpowiada na IDENTIFY i HEALTH) oraz Kafka (czyta komendy
 # START/STOP/BLOCK/ACTIVATE z partycji swojego regionu w wm.ws.commands, wysyła
 # TELEMETRY co 1 s i FINISHED do wm.ws.events). Menu z klawiatury: w (poproś
-# o podlewanie), s (stop), f (awaria).
+# o podlewanie), s (stop), f (awaria). Trwające podlewanie zapisuje co sekundę do pliku,
+# więc po awarii i ponownym uruchomieniu silnik je wznawia.
 import argparse
+import json
+import os
 import random
 import socket
 import threading
@@ -33,11 +36,14 @@ class EngineState:
         self.stop_watering = threading.Event()  # menu "s": end the irrigation now
         self.out_of_service = threading.Event()  # Central's BLOCK (until ACTIVATE)
         self.listening = threading.Event()  # our region's Kafka partition is assigned
+        self.watering = threading.Event()  # a water() thread is running
         self.supervised = threading.Event()  # a monitor is connected and has identified us
         self.central_up: bool | None = None  # per the monitor; None = unknown (no monitor)
 
 
 RETRY_DELAY = 3.0  # seconds between attempts to reach the monitor
+# where the running irrigation is saved (each station has its own file there)
+STATE_DIR = os.environ.get("WM_STATE_DIR", ".")
 LISTEN_TIMEOUT = 2.0  # max wait for Kafka before answering IDENTIFY (monitor waits 3 s)
 
 MENU = ("[WM_WS_E] menu: w <operator_id> <seconds> = water (e.g. w OP1 30), "
@@ -99,20 +105,60 @@ def keyboard_loop(me: EngineState, producer: Producer) -> None:
             print(MENU)
 
 
+# Plik z trwającym podlewaniem tej stacji, np. ./wm_ws_e_WS2.json.
+def state_path(ws_id: str) -> str:
+    return os.path.join(STATE_DIR, f"wm_ws_e_{ws_id}.json")
+
+
+# Zapisuje stan podlewania. Najpierw do pliku tymczasowego, potem os.replace() podmienia
+# go w jednym, atomowym kroku – awaria w połowie zapisu nie zostawi uszkodzonego pliku.
+def save_watering(saved: dict) -> None:
+    path = state_path(saved["ws_id"])
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(saved, f)
+    os.replace(path + ".tmp", path)
+
+
+# Zapisany stan albo None (brak pliku = nie było przerwanego podlewania).
+def load_watering(ws_id: str) -> dict | None:
+    try:
+        with open(state_path(ws_id), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:  # unreadable: better not to water blindly
+        print(f"[WM_WS_E] ignoring a broken saved irrigation ({e})")
+        return None
+
+
+# Usuwa plik po zakończonym podlewaniu (FINISHED już wysłany).
+def forget_watering(ws_id: str) -> None:
+    try:
+        os.remove(state_path(ws_id))
+    except FileNotFoundError:
+        pass
+
+
 # Wątek jednego podlewania (startuje go handle_command po START): co sekundę losuje
 # przepływ 18–22 L/min, sumuje objętość i publikuje TELEMETRY. Kończy się po czasie,
 # po stopie, awarii albo blokadzie i publikuje FINISHED z powodem
 # (TIME_LIMIT/STOPPED/LEAK/BLOCKED). Czytają to Central (handle_*) i FO.
-def water(producer: Producer, msg: dict, me: EngineState) -> None:
+# Po każdej sekundzie zapisuje stan do pliku (save_watering); po FINISHED plik usuwa.
+# Przy wznowieniu (resume_watering) zaczyna od zapisanych `elapsed` i `volume`.
+def water(producer: Producer, msg: dict, me: EngineState,
+          elapsed: int = 0, volume: float = 0.0) -> None:
     """Runs in its own thread: simulate the flow meter, sending a TELEMETRY
     reading every second, until the time limit, a stop, a fault or a block."""
     ws_id, rid, duration = msg["ws_id"], msg["request_id"], msg["duration"]
     op = msg["operator_id"]  # in every event, so a restarted FO can recognise its own
     region = me.region  # START only reaches us after IDENTIFY, so it is known
     assert region is not None
-    print(f"[WM_WS_E] VALVE OPEN: request {rid} by {op}, {duration} s")
+    me.watering.set()
+    resumed = f", resumed at {elapsed} s" if elapsed else ""
+    print(f"[WM_WS_E] VALVE OPEN: request {rid} by {op}, {duration} s{resumed}")
     me.stop_watering.clear()  # forget an "s" pressed while we weren't watering
-    volume, elapsed = 0.0, 0
+    saved = {"ws_id": ws_id, "request_id": rid, "operator_id": op, "duration": duration}
+    save_watering(saved | {"elapsed": elapsed, "volume": volume})
 
     # never water with a fault or while Central has us out of service
     while elapsed < duration and not me.fault.is_set() and not me.out_of_service.is_set():
@@ -126,6 +172,7 @@ def water(producer: Producer, msg: dict, me: EngineState) -> None:
                    ws_id=ws_id, request_id=rid, operator_id=op, flow=flow,
                    volume=round(volume, 2), elapsed=elapsed)
         print(f"[WM_WS_E] {flow} L/min, {volume:.2f} L ({elapsed}/{duration} s)")
+        save_watering(saved | {"elapsed": elapsed, "volume": round(volume, 2)})
 
     if me.fault.is_set():
         reason = km.EndReason.LEAK
@@ -138,9 +185,33 @@ def water(producer: Producer, msg: dict, me: EngineState) -> None:
     km.publish(producer, km.WS_EVENTS, region, ws_id, km.MsgType.FINISHED,
                ws_id=ws_id, request_id=rid, operator_id=op, volume=round(volume, 2),
                duration=elapsed, reason=reason)
+    forget_watering(ws_id)  # only now: a crash before this line resends FINISHED
+    me.watering.clear()
     print(f"[WM_WS_E] VALVE CLOSED ({reason}): {volume:.2f} L in {elapsed} s")
     if me.central_up is False:  # PDF: finish the watering, then stop until Central is back
         print("[WM_WS_E] Unable to connect to WM_Central: no new irrigations until it is back")
+
+
+# Wołana po IDENTIFY (dopiero wtedy znamy ws_id): jeśli jest plik z podlewaniem
+# przerwanym awarią silnika, wysyła RESUMED do Central i podlewa dalej przez pozostały
+# czas (wymóg: stacja nie gubi tego, co już podlała, i na końcu wysyła wynik).
+def resume_watering(producer: Producer, me: EngineState) -> None:
+    """Continue an irrigation that was running when the engine went down."""
+    if me.watering.is_set() or me.ws_id is None or me.region is None:
+        return  # already watering (the monitor reconnected), or not identified yet
+    saved = load_watering(me.ws_id)
+    if saved is None:
+        return
+    elapsed, volume = saved["elapsed"], saved["volume"]
+    print(f"[WM_WS_E] unfinished irrigation {saved['request_id']} found "
+          f"({elapsed}/{saved['duration']} s, {volume} L): resuming it")
+    km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.RESUMED,
+               ws_id=me.ws_id, request_id=saved["request_id"],
+               operator_id=saved["operator_id"], duration=saved["duration"],
+               elapsed=elapsed, volume=volume)
+    me.watering.set()  # at once, so a quick second IDENTIFY can't resume it twice
+    threading.Thread(target=water, args=(producer, saved, me, elapsed, volume),
+                     daemon=True).start()
 
 
 # Reakcja na jedną wiadomość Kafki dla naszej stacji: START -> nowy wątek water(),
@@ -216,11 +287,12 @@ def update_central(me: EngineState, up: bool) -> None:
 
 
 # Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id, lokalizację i region, czeka
-# (max 2 s), aż wątek Kafki zacznie czytać partycję regionu, i odpowiada OK – dzięki
+# (max 2 s), aż wątek Kafki zacznie czytać partycję regionu, wznawia przerwane
+# podlewanie (resume_watering) i odpowiada OK – dzięki
 # temu monitor zgłosi nas jako zdrowych dopiero, gdy START na pewno do nas dotrze;
 # HEALTH#<UP|DOWN> -> update_central, potem OK albo KO (gdy jest awaria); KO od monitora = odmowa (inny silnik jest już
 # podłączony) -> ConnectionError i ponowna próba za 3 s. Działa, aż monitor się rozłączy.
-def monitor_loop(sock: socket.socket, me: EngineState) -> None:
+def monitor_loop(sock: socket.socket, me: EngineState, producer: Producer) -> None:
     """Answer the monitor's IDENTIFY and HEALTH requests until it disconnects."""
     while True:
         msg = recv(sock)
@@ -233,6 +305,7 @@ def monitor_loop(sock: socket.socket, me: EngineState) -> None:
             me.supervised.set()
             if not me.listening.wait(LISTEN_TIMEOUT):
                 print("[WM_WS_E] not listening on Kafka yet, Central's commands may be missed")
+            resume_watering(producer, me)  # before OK: Central hears RESUMED first
             send(sock, Message(OpCode.OK))
         elif msg.op == OpCode.HEALTH:
             update_central(me, msg.fields != [CENTRAL_DOWN])
@@ -275,7 +348,7 @@ def run() -> None:
                 continue
             print(f"[WM_WS_E] connected to monitor at {args.monitor}")
             try:
-                monitor_loop(sock, me)
+                monitor_loop(sock, me, producer)
             except ConnectionError as e:
                 print(f"[WM_WS_E] lost the monitor ({e}), reconnecting")
                 print("[WM_WS_E] FAULTY: no irrigations until a monitor is back")

@@ -52,7 +52,8 @@ REPORT_STATES = {
 # Obsługuje jedną wiadomość od uwierzytelnionego monitora i zwraca odpowiedź:
 # PING -> OK (samo dotarcie dowodzi, że monitor żyje), LEAK/RECOVERED -> table.set_state.
 # Jeśli awaria (LEAK) przyszła w trakcie podlewania, wysyła przez Kafkę STOP do
-# silnika (wm.ws.commands), żeby na pewno zamknął zawór.
+# silnika (wm.ws.commands), żeby na pewno zamknął zawór, i odpina prośbę od stacji
+# (table.interrupt) – wróci do niej, jeśli zrestartowany silnik ją wznowi (RESUMED).
 def handle_report(
     msg: Message, ws_id: str, table: StationTable, producer: Producer
 ) -> Message:
@@ -67,7 +68,9 @@ def handle_report(
         # a fault during irrigation: make sure the engine closes the valve
         km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.STOP,
                    ws_id=ws_id, reason=km.EndReason.LEAK)
-        print(f"[WM_Central] {ws_id} leaked while watering: STOP sent")
+        interrupted = table.interrupt(ws_id)
+        rid = interrupted[0] if interrupted else "?"
+        print(f"[WM_Central] {ws_id} failed while watering {rid}: STOP sent")
     return Message(OpCode.OK)
 
 

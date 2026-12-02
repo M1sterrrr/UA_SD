@@ -13,7 +13,7 @@ wm.fo.notifications  operator_id  WM_Central         WM_FO       REQUEST_STATUS,
                                                                  TELEMETRY, FINISHED (relayed)
 wm.ws.commands       ws_id        WM_Central         WM_WS_E     START, STOP, BLOCK, ACTIVATE,
                                                                  REQUEST_STATUS
-wm.ws.events         ws_id        WM_WS_E            WM_Central  TELEMETRY, FINISHED,
+wm.ws.events         ws_id        WM_WS_E            WM_Central  TELEMETRY, FINISHED, RESUMED,
                                                                  IRRIGATION_REQUEST (menu "w")
 (*) the admin's "start" command
 
@@ -68,6 +68,8 @@ class MsgType(StrEnum):
     # wm.ws.events (Central relays them to wm.fo.notifications)
     TELEMETRY = "TELEMETRY"  # ws_id, request_id, operator_id, flow, volume, elapsed
     FINISHED = "FINISHED"  # ws_id, request_id, operator_id, volume, duration, reason
+    # engine restarted and continues an irrigation it had saved before it went down
+    RESUMED = "RESUMED"  # ws_id, request_id, operator_id, duration, elapsed, volume
     # wm.fo.notifications, wm.ws.commands (answer to the menu "w")
     REQUEST_STATUS = (
         "REQUEST_STATUS"  # request_id, operator_id, ws_id, region, status, reason
