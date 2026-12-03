@@ -65,7 +65,8 @@ def make_handler(
             except (ValueError, KeyError, TypeError):
                 self.reply(400, "text/plain", b'expected {"command": "..."}')
                 return
-            results = admin.run_command(command, table, producer)  # same as the console
+            # same as the console; the browser's IP goes to the audit log
+            results = admin.run_command(command, table, producer, self.client_address[0])
             for result in results:
                 print(f"[WM_Central] dashboard: {result}")
             self.reply(200, "application/json", json.dumps({"results": results}).encode())

@@ -1,9 +1,10 @@
-# Pliki, których git nie śledzi: środowisko .venv, cache, lokalna baza *.db, sekrety .env.
+# Pliki, których git nie śledzi: środowisko .venv, cache, lokalna baza *.db i log audytu, sekrety .env.
 .venv/
 __pycache__/
 *.pyc
 .env
 *.db
+audit.log
 wm_ws_e_*.json
 .ruff_cache/
 .pytest_cache/

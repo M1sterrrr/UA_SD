@@ -1,5 +1,7 @@
-# Pomocnicze funkcje dla argumentów linii poleceń, wspólne dla wszystkich aplikacji.
+# Pomocnicze funkcje wspólne dla wszystkich aplikacji: argumenty linii poleceń i własny adres IP.
 import argparse
+import os
+import socket
 
 
 # Zamienia tekst "host:port" na krotkę ("host", port). Podawana jako type= w argparse
@@ -13,3 +15,20 @@ def host_port(text: str) -> tuple[str, int]:
     if not sep or not host or not port.isdigit():
         raise argparse.ArgumentTypeError(f"expected HOST:PORT, got {text!r}")
     return host, int(port)
+
+
+# Adres IP tej maszyny, który trafia do logu audytowego Central (pole "ip" w prośbach FO).
+# Najpierw zmienna WM_PUBLIC_IP (w Dockerze kontener widzi tylko swój wewnętrzny adres,
+# więc w laboratorium podajemy adres komputera). Inaczej: "połączenie" UDP z dowolnym
+# adresem – nic nie jest wysyłane, ale system wybiera kartę sieciową, a getsockname()
+# zwraca jej adres. Bez sieci -> "unknown".
+def my_ip() -> str:
+    """This machine's IP address: $WM_PUBLIC_IP, or the one of the default network card."""
+    if ip := os.environ.get("WM_PUBLIC_IP"):
+        return ip
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))  # UDP connect sends nothing, it only picks a route
+            return s.getsockname()[0]
+    except OSError:
+        return "unknown"

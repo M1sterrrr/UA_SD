@@ -12,7 +12,7 @@ import time
 from confluent_kafka import Consumer, Producer
 
 from wm_common import kafka_msgs as km
-from wm_common.cli import host_port
+from wm_common.cli import host_port, my_ip
 from wm_common.regions import REGIONS
 
 ANSWER_TIMEOUT = 10.0  # seconds to wait for Central's verdict
@@ -183,7 +183,8 @@ def follow_irrigation(inbox: Inbox, request_id: str) -> None:
 
 # Jedno podlewanie od początku do końca: nowe request_id -> follow (Inbox ma przekazywać
 # wiadomości o nim) -> publish IRRIGATION_REQUEST (z regionem operatora) ->
-# wait_for_verdict -> (jeśli zgoda) follow_irrigation -> unfollow. Gdy Central nie
+# wait_for_verdict -> (jeśli zgoda) follow_irrigation -> unfollow. Pole "ip" (my_ip)
+# trafia do logu audytowego Central (Release 2: skąd przyszła prośba). Gdy Central nie
 # działa, prośby w ogóle nie wysyła (PDF: nowych próśb nie da się wtedy przyjąć).
 # Wołana z run_file i run_interactive.
 def run_request(producer: Producer, inbox: Inbox, operator_id: str, region: str,
@@ -197,7 +198,8 @@ def run_request(producer: Producer, inbox: Inbox, operator_id: str, region: str,
     try:
         km.publish(producer, km.FO_REQUESTS, region, operator_id,
                    km.MsgType.IRRIGATION_REQUEST, request_id=request_id,
-                   operator_id=operator_id, ws_id=ws_id, duration=duration, region=region)
+                   operator_id=operator_id, ws_id=ws_id, duration=duration, region=region,
+                   ip=my_ip())
         print(f"[WM_FO] request {request_id} sent: {ws_id} for {duration} s")
         if wait_for_verdict(inbox, request_id):
             follow_irrigation(inbox, request_id)

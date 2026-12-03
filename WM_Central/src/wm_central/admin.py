@@ -5,6 +5,7 @@
 
 from confluent_kafka import Producer
 
+from wm_central import audit
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
 
@@ -60,7 +61,10 @@ def activate(table: StationTable, producer: Producer, ws_id: str) -> str:
 # Parsuje jedną linię komendy, np. "block WS2" albo "start all 30", i woła
 # start/block/activate dla każdej stacji docelowej ("all" = table.ids()).
 # Zwraca listę komunikatów. Wołana przez console() i dashboard (POST /api/command).
-def run_command(line: str, table: StationTable, producer: Producer) -> list[str]:
+# Każdy wynik trafia do logu audytowego jako akcja administratora; `ip` = skąd przyszła
+# komenda ("console" dla klawiatury Central, IP przeglądarki dla dashboardu).
+def run_command(line: str, table: StationTable, producer: Producer,
+                ip: str = "console") -> list[str]:
     """Execute one admin command line. Returns one result message per station."""
     words = line.split()
     if not words or words[0] == "help":
@@ -72,12 +76,16 @@ def run_command(line: str, table: StationTable, producer: Producer) -> list[str]
     targets = table.ids() if args[0].lower() == "all" else [args[0]]
 
     if cmd == "start" and len(args) == 2 and args[1].isdigit():
-        return [start(table, producer, ws_id, int(args[1])) for ws_id in targets]
-    if cmd == "block" and len(args) == 1:
-        return [block(table, producer, ws_id) for ws_id in targets]
-    if cmd == "activate" and len(args) == 1:
-        return [activate(table, producer, ws_id) for ws_id in targets]
-    return [HELP]
+        results = [start(table, producer, ws_id, int(args[1])) for ws_id in targets]
+    elif cmd == "block" and len(args) == 1:
+        results = [block(table, producer, ws_id) for ws_id in targets]
+    elif cmd == "activate" and len(args) == 1:
+        results = [activate(table, producer, ws_id) for ws_id in targets]
+    else:
+        return [HELP]
+    for result in results:
+        audit.event("admin", ip, f"ADMIN_{cmd.upper()}", result)
+    return results
 
 
 # Wątek konsoli: czyta linie z klawiatury terminala Central i wykonuje je przez

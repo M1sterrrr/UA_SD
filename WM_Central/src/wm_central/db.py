@@ -1,6 +1,7 @@
 # Trwałe dane Central w SQLite: tabela stacji (id, lokalizacja, region), operatorów
-# (id, nazwa, region) i podlewań (każde zatwierdzone podlewanie i jego wynik – przetrwa
-# restart Central, więc spóźniony FINISHED wciąż trafi do operatora).
+# (id, nazwa, region), podlewań (każde zatwierdzone podlewanie i jego wynik – przetrwa
+# restart Central, więc spóźniony FINISHED wciąż trafi do operatora) i log audytowy
+# (Release 2: kto, kiedy, z jakiego IP i co zrobił – zapisuje go audit.py).
 # Tylko Central korzysta z bazy. Ścieżkę pliku zmienia zmienna WM_DB_PATH (w Dockerze:
 # /data/wm_central.db na wolumenie). Stan "na żywo" (WATERING, LEAK, ...) NIE jest
 # w bazie – trzyma go w pamięci StationTable (stations.py).
@@ -30,6 +31,14 @@ CREATE TABLE IF NOT EXISTS irrigations (
     reason      TEXT,               -- NULL while running; then TIME_LIMIT, STOPPED, ...
     volume      REAL,               -- litres, once finished
     finished    TEXT
+);
+CREATE TABLE IF NOT EXISTS audit (         -- Release 2: who did what, when and from where
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    time    TEXT NOT NULL,      -- local date and time of the event
+    who     TEXT NOT NULL,      -- station, operator or "admin"
+    ip      TEXT NOT NULL,      -- where it came from ("-" when unknown, e.g. over Kafka)
+    action  TEXT NOT NULL,      -- AUTH_OK, IRRIGATION_DENIED, BLOCK, ...
+    details TEXT NOT NULL       -- free text: the parameters, the reason, ...
 );
 """
 
@@ -109,3 +118,16 @@ def finish_irrigation(conn: sqlite3.Connection, request_id: str, reason: str,
                            "WHERE request_id = ? AND reason IS NULL",
                            (reason, volume, request_id))
     return cur.rowcount == 1
+
+
+# Dopisuje jedno zdarzenie do logu audytowego. Wołana tylko z audit.event().
+def add_audit(conn: sqlite3.Connection, time: str, who: str, ip: str, action: str,
+              details: str) -> None:
+    with conn:
+        conn.execute("INSERT INTO audit (time, who, ip, action, details) "
+                     "VALUES (?, ?, ?, ?, ?)", (time, who, ip, action, details))
+
+
+# Ostatnie `limit` zdarzeń audytu, najnowsze pierwsze (do dashboardu / API_Central).
+def list_audit(conn: sqlite3.Connection, limit: int = 50) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

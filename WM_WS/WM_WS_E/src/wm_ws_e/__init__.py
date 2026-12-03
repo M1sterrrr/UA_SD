@@ -15,7 +15,7 @@ import time
 from confluent_kafka import Consumer, KafkaException, Producer
 
 from wm_common import kafka_msgs as km
-from wm_common.cli import host_port
+from wm_common.cli import host_port, my_ip
 from wm_common.messages import CENTRAL_DOWN, Message, OpCode, recv, send
 
 
@@ -53,6 +53,7 @@ MENU = ("[WM_WS_E] menu: w <operator_id> <seconds> = water (e.g. w OP1 30), "
 # Menu "w OP1 30": silnik prosi Central o podlewanie jak FO (IRRIGATION_REQUEST, ale
 # w wm.ws.events, z regionem stacji – operator musi być z tego regionu). Werdykt
 # (REQUEST_STATUS) przyjdzie w wm.ws.commands; jeśli zgoda, przyjdzie też zwykły START.
+# Pole "ip" (my_ip) trafia do logu audytowego Central.
 def request_watering(producer: Producer, me: EngineState, words: list[str]) -> None:
     """Menu "w OP1 30": ask Central for an irrigation, exactly like the FO app does.
     Central checks it and, if authorized, sends us a normal START."""
@@ -74,7 +75,7 @@ def request_watering(producer: Producer, me: EngineState, words: list[str]) -> N
     request_id = km.new_request_id()
     km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.IRRIGATION_REQUEST,
                request_id=request_id, operator_id=operator_id,
-               ws_id=me.ws_id, duration=duration, region=me.region)
+               ws_id=me.ws_id, duration=duration, region=me.region, ip=my_ip())
     print(f"[WM_WS_E] request {request_id} sent to Central: {duration} s for {operator_id}")
 
 

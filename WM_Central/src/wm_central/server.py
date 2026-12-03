@@ -9,7 +9,7 @@ import threading
 
 from confluent_kafka import Producer
 
-from wm_central import db
+from wm_central import audit, db
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
 from wm_common.messages import Message, OpCode, recv, send
@@ -21,11 +21,13 @@ MONITOR_TIMEOUT = 6.0  # monitors PING every 2 s: ~3 missed in a row = disconnec
 
 # Pierwsza wiadomość musi być AUTH#<ws_id>, a ID musi istnieć w bazie (db.get_station).
 # Zwraca wiersz stacji albo wysyła KO i zwraca None. Wołana z handle_monitor().
-def authenticate(conn: socket.socket) -> sqlite3.Row | None:
+# Każda odmowa trafia do logu audytowego z IP monitora (`ip`).
+def authenticate(conn: socket.socket, ip: str) -> sqlite3.Row | None:
     """First message must be AUTH#<ws_id> with an ID that exists in the DB.
     Returns the station's DB row if valid; sends KO and returns None if not."""
     msg = recv(conn)
     if msg.op != OpCode.AUTH or len(msg.fields) != 1:
+        audit.event("?", ip, "AUTH_FAILED", f"bad first message {msg.to_text()!r}")
         send(conn, Message(OpCode.KO, ["expected AUTH#<ws_id>"]))
         return None
 
@@ -38,6 +40,7 @@ def authenticate(conn: socket.socket) -> sqlite3.Row | None:
 
     if station is None:
         print(f"[WM_Central] REJECTED unknown station {ws_id!r}")
+        audit.event(ws_id, ip, "AUTH_FAILED", "unknown station")
         send(conn, Message(OpCode.KO, ["unknown station"]))
     return station
 
@@ -84,21 +87,24 @@ def handle_report(
 # Ciało wątku jednego monitora, od połączenia do rozłączenia: authenticate ->
 # table.connect (odrzuca drugi monitor z tym samym ID) -> OK#lokalizacja#region -> pętla
 # recv / handle_report / send. Blok finally zawsze ustawia DISCONNECTED, gdy połączenie
-# się skończy (rozłączenie, błąd albo timeout).
+# się skończy (rozłączenie, błąd albo timeout). Audyt: AUTH_OK / AUTH_FAILED, każda
+# wiadomość inna niż PING (LEAK, RECOVERED) i DISCONNECTED – zawsze z IP monitora.
 def handle_monitor(
     conn: socket.socket, addr: tuple, table: StationTable, producer: Producer
 ) -> None:
     """Runs in its own thread for the whole life of one monitor connection."""
+    ip = addr[0]  # the monitor's IP address, for the audit log
     with conn:
         try:
             conn.settimeout(AUTH_TIMEOUT)
-            station = authenticate(conn)
+            station = authenticate(conn, ip)
             if station is None:
                 return
             ws_id, location, region = station["id"], station["location"], station["region"]
 
             if not table.connect(ws_id, location, region):
                 print(f"[WM_Central] REJECTED {ws_id}: already connected")
+                audit.event(ws_id, ip, "AUTH_FAILED", "already connected")
                 send(conn, Message(OpCode.KO, ["already connected"]))
                 return
 
@@ -106,14 +112,18 @@ def handle_monitor(
                 # the monitor passes both on to its engine (IDENTIFY)
                 send(conn, Message(OpCode.OK, [location, region]))
                 print(f"[WM_Central] station {ws_id} ({location}, {region}) authenticated")
+                audit.event(ws_id, ip, "AUTH_OK", f"{location}, {region}")
                 conn.settimeout(MONITOR_TIMEOUT)  # silence this long = monitor is gone
                 while True:
                     msg = recv(conn)
-                    if msg.op != OpCode.PING:  # heartbeats would flood the log
+                    reply = handle_report(msg, ws_id, table, producer)
+                    if msg.op != OpCode.PING:  # heartbeats would flood the logs
                         print(f"[WM_Central] {ws_id}: {msg.to_text()}")
-                    send(conn, handle_report(msg, ws_id, table, producer))
+                        audit.event(ws_id, ip, str(msg.op), f"reply {reply.to_text()}")
+                    send(conn, reply)
             finally:
                 table.set_state(ws_id, WSState.DISCONNECTED)
+                audit.event(ws_id, ip, "DISCONNECTED", "monitor connection closed")
         except (ConnectionError, TimeoutError, ValueError) as e:
             print(f"[WM_Central] connection from {addr} closed ({e})")
 

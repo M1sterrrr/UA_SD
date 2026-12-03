@@ -26,7 +26,8 @@ the FO does not have).
 
 Every message value is a JSON object with a "type" field, e.g.
     {"type": "IRRIGATION_REQUEST", "request_id": "a1b2", "operator_id": "OP1",
-     "ws_id": "WS2", "duration": 30, "region": "NORTE"}
+     "ws_id": "WS2", "duration": 30, "region": "NORTE", "ip": "192.168.1.20"}
+("ip" = the sender's address, Release 2: only for Central's audit log.)
 """
 
 import json

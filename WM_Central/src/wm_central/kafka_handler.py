@@ -13,7 +13,7 @@ from collections import deque
 
 from confluent_kafka import Consumer, KafkaException, Producer
 
-from wm_central import admin, db
+from wm_central import admin, audit, db
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
 from wm_common.regions import REGIONS
@@ -38,6 +38,18 @@ def remember(msg: dict, verdict: str) -> None:
         "operator_id": msg["operator_id"], "ws_id": msg["ws_id"],
         "duration": msg["duration"], "verdict": verdict,
     })
+
+
+# Zapis werdyktu w logu audytowym: kto prosił (operator), z jakiego IP (pole "ip", które
+# FO i silnik dodają do prośby; stare wersje go nie mają -> "-"), o co i jaki był wynik.
+def audit_request(msg: dict, origin: str, verdict: str, reason: str = "") -> None:
+    where = "station menu" if origin == km.WS_EVENTS else "FO/admin"
+    details = (f"{msg['request_id']}: {msg['ws_id']} for {msg['duration']} s "
+               f"({msg['region']}, via {where})")
+    if reason:
+        details += f" - {reason}"
+    audit.event(msg["operator_id"], msg.get("ip", audit.UNKNOWN_IP),
+                f"IRRIGATION_{verdict}", details)
 
 
 # Wysyła REQUEST_STATUS (RECEIVED/AUTHORIZED/DENIED) temu, kto prosił: prośba z menu
@@ -112,6 +124,7 @@ def handle_request(
         print(f"[WM_Central] request {rid} DENIED: {reason}")
         notify(producer, msg, origin, km.Status.DENIED, reason)
         remember(msg, f"DENIED: {reason}")
+        audit_request(msg, origin, "DENIED", reason)
         return
 
     # the station is reserved (so it is in msg["region"]): remember the irrigation
@@ -131,6 +144,7 @@ def handle_request(
     print(f"[WM_Central] request {rid} AUTHORIZED, START sent to {msg['ws_id']}")
     notify(producer, msg, origin, km.Status.AUTHORIZED)
     remember(msg, "AUTHORIZED")
+    audit_request(msg, origin, "AUTHORIZED")
 
 
 # Przekazuje wiadomość stacji (TELEMETRY, FINISHED albo RESUMED) bez zmian operatorowi, który
@@ -181,6 +195,8 @@ def handle_resumed(msg: dict, table: StationTable, db_conn: sqlite3.Connection,
     table.adopt(ws_id, rid, msg["operator_id"])
     print(f"[WM_Central] {ws_id} RESUMED request {rid} after an engine restart "
           f"({msg['elapsed']}/{msg['duration']} s, {msg['volume']} L so far)")
+    audit.event(ws_id, audit.UNKNOWN_IP, "IRRIGATION_RESUMED",
+                f"{rid} after an engine restart, {msg['volume']} L so far")
     relay_to_operator(msg, table, producer)
 
 
@@ -198,6 +214,8 @@ def handle_finished(msg: dict, table: StationTable, db_conn: sqlite3.Connection,
             f"[WM_Central] {msg['ws_id']} finished request {rid} "
             f"({msg['reason']}): {msg['volume']} L in {msg['duration']} s"
         )
+        audit.event(msg["ws_id"], audit.UNKNOWN_IP, "IRRIGATION_FINISHED",
+                    f"{rid} ({msg['reason']}): {msg['volume']} L in {msg['duration']} s")
         relay_to_operator(msg, table, producer)
 
 
