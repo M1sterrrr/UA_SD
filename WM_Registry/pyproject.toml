@@ -1,0 +1,20 @@
+# Pakiet wm-registry (Release 2). [project.scripts] tworzy komendę WM_Registry -> funkcja main()
+# z wm_registry/__init__.py. Tylko biblioteka standardowa + wm-common (lista regionów).
+[project]
+name = "wm-registry"
+version = "0.1.0"
+description = "WM_Registry: REST API where water stations register and get their token"
+requires-python = ">=3.12"
+dependencies = [
+    "wm-common",
+]
+
+[project.scripts]
+WM_Registry = "wm_registry:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+wm-common = { workspace = true }

@@ -12,6 +12,7 @@ members = [
     "wm-central",
     "wm-common",
     "wm-fo",
+    "wm-registry",
     "wm-ws-e",
     "wm-ws-m",
 ]
@@ -336,6 +337,17 @@ requires-dist = [
 name = "wm-fo"
 version = "0.1.0"
 source = { editable = "WM_FO" }
+dependencies = [
+    { name = "wm-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "wm-common", editable = "WM_COMMON" }]
+
+[[package]]
+name = "wm-registry"
+version = "0.1.0"
+source = { editable = "WM_Registry" }
 dependencies = [
     { name = "wm-common" },
 ]
