@@ -13,5 +13,7 @@ wm_ws_m_*.json
 .cursor/
 playground/
 docs/
+.DS_Store
+
 # Klucze i certyfikaty TLS tworzy certs/make_certs.sh – nie trafiają do gita.
 certs/*.pem
