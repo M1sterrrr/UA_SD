@@ -32,7 +32,7 @@ class Station:
 class StationTable:
     """Thread-safe table of stations. Every access goes through the lock."""
 
-    # Buduje tabelę z wierszy bazy (db.list_stations); na starcie każda stacja jest
+    # Buduje tabelę z wierszy bazy (db.list_credentials); na starcie każda stacja jest
     # DISCONNECTED, dopóki jej monitor się nie połączy.
     def __init__(self, rows: list[sqlite3.Row]) -> None:
         self._lock = threading.Lock()

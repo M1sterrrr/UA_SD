@@ -48,6 +48,7 @@ def public(row) -> dict:
         "region": row["region"],
         "registered": row["registered"],
         "expires": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["expires"])),
+        "expires_at": row["expires"],  # the same as unix time: Central's cache compares it
         "token_valid": row["expires"] > time.time(),
     }
 

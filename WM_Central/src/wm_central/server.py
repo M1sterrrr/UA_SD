@@ -1,15 +1,15 @@
 # Serwer gniazd Central dla monitorów (WM_WS_M); każdy monitor dostaje własny wątek.
-# Przebieg połączenia: AUTH#<ws_id> -> sprawdzenie w bazie -> OK#<lokalizacja>#<region>,
+# Przebieg połączenia: AUTH#<ws_id>#<token>#<ip> -> sprawdzenie tokenu w WM_Registry
+# (registry.verify, z kopią w bazie na wypadek awarii Registry) -> OK#<lokalizacja>#<region>,
 # potem w pętli PING (co 2 s), LEAK albo RECOVERED. Cisza dłuższa niż 6 s
 # = monitor zniknął -> stacja DISCONNECTED.
 """CENTRAL's socket server: one thread per connected WM_WS_M."""
 import socket
-import sqlite3
 import threading
 
 from confluent_kafka import Producer
 
-from wm_central import audit, db
+from wm_central import audit, registry
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
 from wm_common.messages import Message, OpCode, recv, send
@@ -19,30 +19,30 @@ AUTH_TIMEOUT = 10.0  # a monitor must authenticate within this many seconds
 MONITOR_TIMEOUT = 6.0  # monitors PING every 2 s: ~3 missed in a row = disconnected
 
 
-# Pierwsza wiadomość musi być AUTH#<ws_id>, a ID musi istnieć w bazie (db.get_station).
-# Zwraca wiersz stacji albo wysyła KO i zwraca None. Wołana z handle_monitor().
-# Każda odmowa trafia do logu audytowego z IP monitora (`ip`).
-def authenticate(conn: socket.socket, ip: str) -> sqlite3.Row | None:
-    """First message must be AUTH#<ws_id> with an ID that exists in the DB.
-    Returns the station's DB row if valid; sends KO and returns None if not."""
+# Pierwsza wiadomość musi być AUTH#<ws_id>#<token>#<ip>; token sprawdza registry.verify
+# (WM_Registry, a gdy nie odpowiada – kopia w bazie). Zwraca (ws_id, lokalizacja, region,
+# ip) albo wysyła KO z powodem (np. "token expired") i zwraca None. `ip` to adres, który
+# podał sam monitor (na Railway proxy TCP ukrywa prawdziwy adres klienta); adres
+# z gniazda (`sock_ip`) dopisujemy do opisu w audycie. Wołana z handle_monitor().
+def authenticate(conn: socket.socket, sock_ip: str) -> tuple[str, str, str, str] | None:
+    """First message must be AUTH#<ws_id>#<token>#<ip> with a token WM_Registry accepts.
+    Returns (ws_id, location, region, ip); sends KO and returns None if not."""
     msg = recv(conn)
-    if msg.op != OpCode.AUTH or len(msg.fields) != 1:
-        audit.event("?", ip, "AUTH_FAILED", f"bad first message {msg.to_text()!r}")
-        send(conn, Message(OpCode.KO, ["expected AUTH#<ws_id>"]))
+    if msg.op != OpCode.AUTH or len(msg.fields) != 3:
+        audit.event("?", sock_ip, "AUTH_FAILED", f"bad first message {msg.op}")
+        send(conn, Message(OpCode.KO, ["expected AUTH#<ws_id>#<token>#<ip>"]))
         return None
 
-    ws_id = msg.fields[0]
-    db_conn = db.connect()  # own connection: sqlite3 objects can't be shared between threads
+    ws_id, token, ip = msg.fields
     try:
-        station = db.get_station(db_conn, ws_id)
-    finally:
-        db_conn.close()
-
-    if station is None:
-        print(f"[WM_Central] REJECTED unknown station {ws_id!r}")
-        audit.event(ws_id, ip, "AUTH_FAILED", "unknown station")
-        send(conn, Message(OpCode.KO, ["unknown station"]))
-    return station
+        location, region, source = registry.verify(ws_id, token)
+    except registry.AuthDenied as e:
+        print(f"[WM_Central] REJECTED station {ws_id!r}: {e}")
+        audit.event(ws_id, ip, "AUTH_FAILED", f"{e} (connection from {sock_ip})")
+        send(conn, Message(OpCode.KO, [str(e)]))
+        return None
+    print(f"[WM_Central] {ws_id}: token verified by {source}")
+    return ws_id, location, region, ip
 
 
 # Która wiadomość monitora ustawia jaki stan stacji (używa tego handle_report).
@@ -93,14 +93,14 @@ def handle_monitor(
     conn: socket.socket, addr: tuple, table: StationTable, producer: Producer
 ) -> None:
     """Runs in its own thread for the whole life of one monitor connection."""
-    ip = addr[0]  # the monitor's IP address, for the audit log
+    ip = addr[0]  # until AUTH tells us the monitor's own IP
     with conn:
         try:
             conn.settimeout(AUTH_TIMEOUT)
             station = authenticate(conn, ip)
             if station is None:
                 return
-            ws_id, location, region = station["id"], station["location"], station["region"]
+            ws_id, location, region, ip = station
 
             if not table.connect(ws_id, location, region):
                 print(f"[WM_Central] REJECTED {ws_id}: already connected")

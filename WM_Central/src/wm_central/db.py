@@ -1,5 +1,6 @@
-# Trwałe dane Central w SQLite: tabela stacji (id, lokalizacja, region), operatorów
-# (id, nazwa, region), podlewań (każde zatwierdzone podlewanie i jego wynik – przetrwa
+# Trwałe dane Central w SQLite: poświadczenia stacji (credentials – kopia tego, co
+# potwierdził WM_Registry; Release 2: stacji NIE wpisujemy już ręcznie, rejestrują się same
+# w Registry), operatorów (id, nazwa, region), podlewań (każde zatwierdzone podlewanie i jego wynik – przetrwa
 # restart Central, więc spóźniony FINISHED wciąż trafi do operatora) i log audytowy
 # (Release 2: kto, kiedy, z jakiego IP i co zrobił – zapisuje go audit.py).
 # Tylko Central korzysta z bazy. Ścieżkę pliku zmienia zmienna WM_DB_PATH (w Dockerze:
@@ -12,10 +13,13 @@ import sqlite3
 DB_PATH = os.environ.get("WM_DB_PATH", "wm_central.db")
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS stations (
-    id       TEXT PRIMARY KEY,
-    location TEXT NOT NULL,
-    region   TEXT NOT NULL      -- one of wm_common.regions.REGIONS
+CREATE TABLE IF NOT EXISTS credentials (  -- Release 2: cache of tokens WM_Registry confirmed
+    id         TEXT PRIMARY KEY,   -- station ID
+    location   TEXT NOT NULL,      -- from its registration
+    region     TEXT NOT NULL,      -- one of wm_common.regions.REGIONS
+    token_hash TEXT NOT NULL,      -- sha256 of the token (never the token itself)
+    expires    REAL NOT NULL,      -- unix time when the token stops being valid
+    verified   TEXT NOT NULL       -- when WM_Registry last confirmed it
 );
 CREATE TABLE IF NOT EXISTS operators (
     id     TEXT PRIMARY KEY,
@@ -44,8 +48,9 @@ CREATE TABLE IF NOT EXISTS audit (         -- Release 2: who did what, when and 
 
 
 # Otwiera (lub tworzy) plik bazy i tworzy tabele, jeśli ich nie ma. CREATE TABLE IF NOT
-# EXISTS nie zmienia istniejącej tabeli, więc baza sprzed regionów (bez kolumny region)
-# kończy program czytelnym komunikatem zamiast dziwnego błędu później. Każdy wątek otwiera
+# EXISTS nie zmienia istniejącej tabeli, więc baza sprzed regionów (operatorzy bez kolumny
+# region) kończy program czytelnym komunikatem zamiast dziwnego błędu później. (Stara
+# tabela `stations` z Release 1 może zostać w pliku – nikt jej już nie używa.) Każdy wątek otwiera
 # własne połączenie (obiektów sqlite3 nie wolno dzielić między wątkami): run()
 # w __init__.py, server.authenticate, kafka_handler.consume, seed.main.
 def connect(path: str = DB_PATH) -> sqlite3.Connection:
@@ -53,31 +58,41 @@ def connect(path: str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row  # rows behave like dicts: row["location"]
     conn.executescript(SCHEMA)
-    columns = [row["name"] for row in conn.execute("PRAGMA table_info(stations)")]
+    columns = [row["name"] for row in conn.execute("PRAGMA table_info(operators)")]
     if "region" not in columns:
         raise SystemExit(f"[WM_Central] {path} is an old database without regions: "
                          "delete it (docker compose down -v) and start again")
     return conn
 
 
-# Dodaje stację (INSERT). Powtórzone ID -> sqlite3.IntegrityError. Używana przez seed.py.
-def add_station(conn: sqlite3.Connection, ws_id: str, location: str, region: str) -> None:
-    with conn:  # transaction: commit on success, rollback on error
-        conn.execute("INSERT INTO stations (id, location, region) VALUES (?, ?, ?)",
-                     (ws_id, location, region))
-
-
-# Dodaje operatora (INSERT). Używana przez seed.py.
+# Dodaje operatora (INSERT). Powtórzone ID -> sqlite3.IntegrityError. Używana przez seed.py.
 def add_operator(conn: sqlite3.Connection, op_id: str, name: str, region: str) -> None:
-    with conn:
+    with conn:  # transaction: commit on success, rollback on error
         conn.execute("INSERT INTO operators (id, name, region) VALUES (?, ?, ?)",
                      (op_id, name, region))
 
 
-# Wiersz stacji albo None. server.authenticate sprawdza nią, czy monitor podał
-# istniejące ID (AUTH#WS2).
-def get_station(conn: sqlite3.Connection, ws_id: str) -> sqlite3.Row | None:
-    return conn.execute("SELECT * FROM stations WHERE id = ?", (ws_id,)).fetchone()
+# Zapamiętuje stację, którą WM_Registry właśnie potwierdził (nadpisuje starszy wpis).
+# Wołana z registry.verify() po każdym udanym POST /auth.
+def save_credentials(conn: sqlite3.Connection, ws_id: str, location: str, region: str,
+                     token_hash: str, expires: float) -> None:
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO credentials "
+                     "(id, location, region, token_hash, expires, verified) "
+                     "VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))",
+                     (ws_id, location, region, token_hash, expires))
+
+
+# Wiersz poświadczeń stacji albo None. registry.verify() używa go, gdy Registry nie odpowiada.
+def get_credentials(conn: sqlite3.Connection, ws_id: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM credentials WHERE id = ?", (ws_id,)).fetchone()
+
+
+# Usuwa poświadczenia – Registry powiedział, że stacja nie jest zarejestrowana albo token
+# jest zły, więc stara kopia nie może jej już wpuścić, nawet gdy Registry padnie.
+def delete_credentials(conn: sqlite3.Connection, ws_id: str) -> None:
+    with conn:
+        conn.execute("DELETE FROM credentials WHERE id = ?", (ws_id,))
 
 
 # Wiersz operatora albo None. kafka_handler.check_request sprawdza nią, czy prośba
@@ -86,10 +101,15 @@ def get_operator(conn: sqlite3.Connection, op_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM operators WHERE id = ?", (op_id,)).fetchone()
 
 
-# Wszystkie stacje posortowane po ID. run() buduje z nich StationTable i sprawdza,
-# czy baza jest pusta (wtedy seed).
-def list_stations(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    return conn.execute("SELECT * FROM stations ORDER BY id").fetchall()
+# Wszystkie znane stacje (kiedyś potwierdzone przez Registry) posortowane po ID. run()
+# buduje z nich StationTable: po restarcie Central widać je od razu jako DISCONNECTED.
+def list_credentials(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM credentials ORDER BY id").fetchall()
+
+
+# Czy w bazie są operatorzy? Pusta tabela = świeża baza -> run() woła seed.
+def has_operators(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM operators LIMIT 1").fetchone() is not None
 
 
 # Zapisuje zatwierdzone podlewanie (jeszcze trwa: reason = NULL).

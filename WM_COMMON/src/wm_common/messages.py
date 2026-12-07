@@ -23,7 +23,7 @@ class OpCode(StrEnum):
     """Every operation that can travel over our sockets."""
 
     # WM_WS_M -> WM_Central
-    AUTH = "AUTH"            # AUTH#<ws_id>          "I am station <ws_id>"
+    AUTH = "AUTH"            # AUTH#<ws_id>#<token>#<ip>  "I am <ws_id>, WM_Registry gave me <token>"
     LEAK = "LEAK"            # LEAK#<ws_id>          "my station has a fault"
     RECOVERED = "RECOVERED"  # RECOVERED#<ws_id>     "the fault is fixed"
     PING = "PING"            # PING#<ws_id>          "still alive" (heartbeat every few s)

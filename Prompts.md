@@ -49,3 +49,5 @@ update uv lock with needed info after adding new packages
 ok do the POST /auth. body with ws_id and token, same X-Registry-Key as the rest. hash the token and compare to whats in sqlite, check expiry. 200 + station info / 401 / 404 with a reason string
 
 add r = register, d = unregister, s = status but also show the registry line. if location/region werent passed as args, ask in the r flow. registry errors should just print, not kill the monitor
+
+central shouldnt keep a hardcoded stations table anymore. stations register in WM_Registry, so on AUTH central has to ask the registry if the token is legit. sketch how that should work before we code it

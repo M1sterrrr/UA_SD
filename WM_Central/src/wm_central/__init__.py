@@ -6,15 +6,16 @@ import argparse
 import os
 import threading
 
-from wm_central import admin, dashboard, db, kafka_handler, seed, server
+from wm_central import admin, dashboard, db, kafka_handler, registry, seed, server
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
 from wm_common.cli import host_port
 
 
 # Start Central: 1) argumenty (albo zmienne środowiskowe WM_SOCKET_PORT, WM_KAFKA,
-# PORT – tak konfiguruje kontener AWS ECS), 2) baza – wypełniana przykładami (seed),
-# jeśli jest pusta, 3) wspólna tabela stacji StationTable (wszystkie DISCONNECTED),
+# PORT – tak konfiguruje kontener; WM_REGISTRY_KEY jest obowiązkowy), 2) baza – operatorzy
+# z seeda, jeśli jest pusta, 3) wspólna tabela stacji StationTable ze stacji znanych
+# z wcześniejszych logowań (wszystkie DISCONNECTED; nowe dojdą przy pierwszym AUTH),
 # 4) tematy Kafki z partycjami dla regionów (czeka na Kafkę) i jeden producent dla
 # całego programu, 5) 4 wątki w tle:
 # kafka_handler.consume (prośby + telemetria), kafka_handler.broadcast_stations (lista
@@ -43,12 +44,17 @@ def run() -> None:
     if args.broker is None:
         parser.error("no Kafka broker: pass HOST:PORT or set WM_KAFKA")
 
+    if not registry.REGISTRY_KEY:
+        parser.error("set WM_REGISTRY_KEY (and WM_REGISTRY_URL, WM_TLS_CA): Central "
+                     "checks every station's token in WM_Registry")
+
     conn = db.connect()
-    if not db.list_stations(conn):  # brand-new database (e.g. a fresh cloud container)
+    if not db.has_operators(conn):  # brand-new database (e.g. a fresh cloud container)
         seed.main()
-    table = StationTable(db.list_stations(conn))
+    # stations verified before (cache): shown as DISCONNECTED until their monitor comes
+    table = StationTable(db.list_credentials(conn))
     conn.close()
-    print(f"[WM_Central] database {db.DB_PATH} loaded")
+    print(f"[WM_Central] database {db.DB_PATH} loaded, WM_Registry at {registry.REGISTRY_URL}")
     table.print_table()
 
     # Topics with one partition per region must exist before anything is published

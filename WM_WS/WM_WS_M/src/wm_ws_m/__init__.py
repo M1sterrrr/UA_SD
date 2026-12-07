@@ -9,11 +9,10 @@
 import argparse
 import os
 import socket
-import sys
 import threading
 import time
 
-from wm_common.cli import host_port
+from wm_common.cli import host_port, my_ip
 from wm_common.messages import CENTRAL_DOWN, CENTRAL_UP, Message, OpCode, recv, send
 from wm_common.regions import REGIONS
 from wm_ws_m.registry import RegistryClient, RegistryError
@@ -23,6 +22,9 @@ HEALTH_TIMEOUT = 3.0   # seconds without an answer before we consider the engine
 AUTH_TIMEOUT = 5.0     # seconds to connect to and get an answer from Central
 PING_INTERVAL = 2.0    # heartbeat to Central (Central drops us after ~3 missed ones)
 RETRY_DELAY = 3.0      # seconds between reconnection attempts
+# Central's refusals that retrying can't fix: the token itself is no good
+# (the reasons come from WM_Registry's POST /auth, passed on by Central)
+TOKEN_REJECTED = ("station not registered", "invalid token", "token expired")
 
 MENU = ("[WM_WS_M] menu: r = register in WM_Registry, d = unregister, "
         "s = status (Central, engine, registration)")
@@ -36,10 +38,12 @@ class CentralLink:
     """The monitor's connection to CENTRAL. Only the thread running run() touches
     the socket; other threads just report the engine's health through report_health()."""
 
-    # Zapamiętuje adres Central i ID stacji; samo połączenie powstaje dopiero w connect().
-    def __init__(self, address: tuple[str, int], ws_id: str) -> None:
+    # Zapamiętuje adres Central, ID stacji i klienta Registry (skąd bierze token);
+    # samo połączenie powstaje dopiero w connect().
+    def __init__(self, address: tuple[str, int], ws_id: str, registry: RegistryClient) -> None:
         self.address = address
         self.ws_id = ws_id
+        self.registry = registry
         self.sock: socket.socket | None = None
         self.location = ""
         self.region = ""
@@ -47,16 +51,24 @@ class CentralLink:
         self.healthy: bool | None = None    # last engine health we know (None = no engine yet)
         self.health_changed = threading.Event()  # "healthy changed, tell Central"
 
-    # Łączy się z Central i wysyła AUTH#<ws_id>, ponawiając co 3 s, aż Central odpowie
-    # OK#<lokalizacja>#<region>. Odmowa przy pierwszym starcie (np. nieznana stacja) kończy
-    # program – ponawianie nic nie da. Później (ponowne łączenie w wątku) tylko ponawiamy:
-    # sys.exit() w wątku zakończyłby sam wątek, a nie program.
-    def connect(self, exit_if_rejected: bool) -> None:
+    # Łączy się z Central i wysyła AUTH#<ws_id>#<token>#<ip>, ponawiając co 3 s, aż Central
+    # odpowie OK#<lokalizacja>#<region>. Bez tokenu najpierw czeka na rejestrację (menu "r").
+    # Odmowa z powodu tokenu (nieważny, wygasł, stacja niezarejestrowana) – ponawianie nic
+    # nie da: zapominamy token i czekamy na nową rejestrację. Inne odmowy (np. "already
+    # connected" – Central jeszcze pamięta stare połączenie; Registry nie odpowiada,
+    # a Central nas nie zna) mogą minąć same, więc tylko ponawiamy.
+    def connect(self) -> None:
         """Keep trying until Central accepts us."""
         while True:
+            token = self.registry.token
+            if token is None:
+                print(f"[WM_WS_M] station {self.ws_id} is not registered: choose 'r' to "
+                      f"register in WM_Registry ({self.registry.url})")
+                self.registry.registered.wait()  # until the menu's "r" succeeds
+                continue
             try:
                 sock = socket.create_connection(self.address, timeout=AUTH_TIMEOUT)
-                send(sock, Message(OpCode.AUTH, [self.ws_id]))
+                send(sock, Message(OpCode.AUTH, [self.ws_id, token, my_ip()]))
                 reply = recv(sock)
             except (OSError, ValueError) as e:  # refused, timed out, or not our protocol
                 print(f"[WM_WS_M] Unable to connect to WM_Central ({e}), "
@@ -67,10 +79,11 @@ class CentralLink:
                 break
             sock.close()
             reason = ", ".join(reply.fields)
-            # "already connected": Central still remembers our old connection, it forgets
-            # it after a timeout, so retrying helps. Anything else at startup does not.
-            if exit_if_rejected and reason != "already connected":
-                sys.exit(f"[WM_WS_M] Central rejected station {self.ws_id}: {reason}")
+            if reason in TOKEN_REJECTED:
+                print(f"[WM_WS_M] Central rejected station {self.ws_id}: {reason}. "
+                      "Register again (r)")
+                self.registry.forget()  # useless now; connect() waits for a new one
+                continue
             print(f"[WM_WS_M] Central refused us ({reason}), retrying in {RETRY_DELAY:.0f} s")
             time.sleep(RETRY_DELAY)
 
@@ -103,7 +116,7 @@ class CentralLink:
         """Runs in its own thread: the only user of the socket to Central."""
         while True:
             if self.sock is None:
-                self.connect(exit_if_rejected=False)
+                self.connect()
             if self.health_changed.wait(PING_INTERVAL):
                 self.health_changed.clear()
                 op = OpCode.RECOVERED if self.healthy else OpCode.LEAK
@@ -247,9 +260,9 @@ def keyboard_loop(central: CentralLink, slot: EngineSlot, registry: RegistryClie
 
 
 # Start monitora: argumenty (port dla silnika, adres Central, ID stacji; Registry
-# i dane rejestracji – domyślnie ze zmiennych środowiskowych), wątek menu, potem
-# CZEKANIE na rejestrację (token z pliku albo menu "r"), pierwsze połączenie z Central
-# (czeka, aż Central wstanie), wątek Central, a wątek główny przyjmuje silniki – każdy
+# i dane rejestracji – domyślnie ze zmiennych środowiskowych), wątek menu, pierwsze
+# połączenie z Central (czeka na rejestrację – token z pliku albo menu "r" – i na to,
+# aż Central wstanie), wątek Central, a wątek główny przyjmuje silniki – każdy
 # w nowym wątku (jak server.serve w Central).
 def run() -> None:
     env = os.environ.get
@@ -272,17 +285,13 @@ def run() -> None:
         parser.error("no Registry key: pass --registry-key or set WM_REGISTRY_KEY")
 
     registry = RegistryClient(args.registry, args.registry_key, args.ca, args.ws_id)
-    central = CentralLink(args.central, args.ws_id)
+    central = CentralLink(args.central, args.ws_id, registry)
     slot = EngineSlot()
     threading.Thread(target=keyboard_loop,
                      args=(central, slot, registry, args.location, args.region),
                      daemon=True).start()
 
-    if not registry.registered.is_set():
-        print(f"[WM_WS_M] station {args.ws_id} is not registered: choose 'r' to register "
-              f"in WM_Registry ({args.registry})")
-        registry.registered.wait()  # until the menu's "r" succeeds
-    central.connect(exit_if_rejected=True)  # waits until Central is up
+    central.connect()  # waits for a registration and until Central accepts us
     threading.Thread(target=central.run, daemon=True).start()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
