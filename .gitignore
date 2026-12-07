@@ -6,6 +6,7 @@ __pycache__/
 *.db
 audit.log
 wm_ws_e_*.json
+wm_ws_m_*.json
 .ruff_cache/
 .pytest_cache/
 .claude/

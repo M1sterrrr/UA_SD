@@ -4,7 +4,10 @@
 # awarię (LEAK). Monitor w ogóle nie używa Kafki.
 # Wątki: główny przyjmuje silniki (accept), każdy silnik ma własny wątek, jeden wątek
 # rozmawia z Central, jeden obsługuje menu z klawiatury.
+# Release 2: zanim stacja połączy się z Central, musi być zarejestrowana w WM_Registry
+# (menu "r", HTTPS – registry.py); token trzyma plik wm_ws_m_<id>.json.
 import argparse
+import os
 import socket
 import sys
 import threading
@@ -12,6 +15,8 @@ import time
 
 from wm_common.cli import host_port
 from wm_common.messages import CENTRAL_DOWN, CENTRAL_UP, Message, OpCode, recv, send
+from wm_common.regions import REGIONS
+from wm_ws_m.registry import RegistryClient, RegistryError
 
 HEALTH_INTERVAL = 1.0  # seconds between health checks (PDF: every second)
 HEALTH_TIMEOUT = 3.0   # seconds without an answer before we consider the engine dead
@@ -19,7 +24,8 @@ AUTH_TIMEOUT = 5.0     # seconds to connect to and get an answer from Central
 PING_INTERVAL = 2.0    # heartbeat to Central (Central drops us after ~3 missed ones)
 RETRY_DELAY = 3.0      # seconds between reconnection attempts
 
-MENU = "[WM_WS_M] menu: s = status"
+MENU = ("[WM_WS_M] menu: r = register in WM_Registry, d = unregister, "
+        "s = status (Central, engine, registration)")
 
 
 # Połączenie monitora z Central. Gniazda używa TYLKO jeden wątek (run), więc nie
@@ -201,41 +207,83 @@ def handle_engine(conn: socket.socket, addr: tuple, slot: EngineSlot,
             slot.release()
 
 
-# Wątek menu z klawiatury. Bez terminala (kontener bez -it) input() rzuca EOFError
-# i wątek po prostu się kończy – reszta monitora działa dalej.
-def keyboard_loop(central: CentralLink, slot: EngineSlot) -> None:
+# Menu "r": lokalizacja i region z argumentów (--location/--region albo WM_LOCATION/
+# WM_REGION); jeśli ich nie podano, pytamy na klawiaturze. Potem PUT do Registry.
+def register(registry: RegistryClient, location: str | None, region: str | None) -> None:
+    if not location:
+        location = input("[WM_WS_M] location (city): ").strip()
+    if not region:
+        region = input(f"[WM_WS_M] region ({'/'.join(REGIONS)}): ").strip().upper()
+    print(f"[WM_WS_M] {registry.register(location, region)}")
+
+
+# Wątek menu z klawiatury: r = rejestracja, d = wyrejestrowanie, s = status. Błąd
+# Registry (np. wyłączony) tylko wypisujemy – monitor działa dalej. Bez terminala
+# (kontener bez -it) input() rzuca EOFError i wątek po prostu się kończy.
+def keyboard_loop(central: CentralLink, slot: EngineSlot, registry: RegistryClient,
+                  location: str | None, region: str | None) -> None:
     """Runs in its own thread: the monitor's local menu."""
     print(MENU)
     while True:
         try:
             choice = input().strip().lower()
+            if choice == "r":
+                register(registry, location, region)
+            elif choice == "d":
+                print(f"[WM_WS_M] {registry.unregister()}")
+            elif choice == "s":
+                health = {None: "unknown", True: "OK", False: "KO (LEAK)"}[central.healthy]
+                where = f" ({central.location}, {central.region})" if central.location else ""
+                print(f"[WM_WS_M] station {central.ws_id}{where}: Central "
+                      f"{'connected' if central.connected.is_set() else 'NOT reachable'}, "
+                      f"engine {slot.addr or 'not connected'}, health {health}")
+                print(f"[WM_WS_M] {registry.status()}")
+            else:
+                print(MENU)
+        except RegistryError as e:
+            print(f"[WM_WS_M] {e}")
         except EOFError:
             return
-        if choice == "s":
-            health = {None: "unknown", True: "OK", False: "KO (LEAK)"}[central.healthy]
-            print(f"[WM_WS_M] station {central.ws_id} ({central.location}, {central.region}): "
-                  f"Central {'connected' if central.connected.is_set() else 'NOT reachable'}, "
-                  f"engine {slot.addr or 'not connected'}, health {health}")
-        else:
-            print(MENU)
 
 
-# Start monitora: argumenty (port dla silnika, adres Central, ID stacji), pierwsze
-# połączenie z Central (czeka, aż Central wstanie), wątek Central i wątek menu,
-# a wątek główny przyjmuje silniki – każdy w nowym wątku (jak server.serve w Central).
+# Start monitora: argumenty (port dla silnika, adres Central, ID stacji; Registry
+# i dane rejestracji – domyślnie ze zmiennych środowiskowych), wątek menu, potem
+# CZEKANIE na rejestrację (token z pliku albo menu "r"), pierwsze połączenie z Central
+# (czeka, aż Central wstanie), wątek Central, a wątek główny przyjmuje silniki – każdy
+# w nowym wątku (jak server.serve w Central).
 def run() -> None:
+    env = os.environ.get
     parser = argparse.ArgumentParser(prog="WM_WS_M")
     parser.add_argument("port", type=int, help="port of the socket server for WM_WS_E")
     parser.add_argument("central", type=host_port, help="WM_Central HOST:PORT")
     parser.add_argument("ws_id", help="ID of this watering station")
+    parser.add_argument("--registry", default=env("WM_REGISTRY_URL", "https://localhost:8443"),
+                        help="WM_Registry URL (default: $WM_REGISTRY_URL)")
+    parser.add_argument("--registry-key", default=env("WM_REGISTRY_KEY"),
+                        help="secret for the X-Registry-Key header (default: $WM_REGISTRY_KEY)")
+    parser.add_argument("--ca", default=env("WM_TLS_CA"),
+                        help="certificate file to trust, e.g. certs/cert.pem (default: $WM_TLS_CA)")
+    parser.add_argument("--location", default=env("WM_LOCATION"),
+                        help="city of the station, for registration (default: $WM_LOCATION)")
+    parser.add_argument("--region", type=str.upper, choices=REGIONS, default=env("WM_REGION"),
+                        help="region of the station, for registration (default: $WM_REGION)")
     args = parser.parse_args()
+    if not args.registry_key:
+        parser.error("no Registry key: pass --registry-key or set WM_REGISTRY_KEY")
 
+    registry = RegistryClient(args.registry, args.registry_key, args.ca, args.ws_id)
     central = CentralLink(args.central, args.ws_id)
+    slot = EngineSlot()
+    threading.Thread(target=keyboard_loop,
+                     args=(central, slot, registry, args.location, args.region),
+                     daemon=True).start()
+
+    if not registry.registered.is_set():
+        print(f"[WM_WS_M] station {args.ws_id} is not registered: choose 'r' to register "
+              f"in WM_Registry ({args.registry})")
+        registry.registered.wait()  # until the menu's "r" succeeds
     central.connect(exit_if_rejected=True)  # waits until Central is up
     threading.Thread(target=central.run, daemon=True).start()
-
-    slot = EngineSlot()
-    threading.Thread(target=keyboard_loop, args=(central, slot), daemon=True).start()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
