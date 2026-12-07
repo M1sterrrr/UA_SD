@@ -27,6 +27,7 @@ class Station:
     blocked: bool = False           # Central's order "out of service" (not a health state)
     key: str | None = None          # Release 2: its symmetric key (db.ws_keys), after AUTH
     key_created: str | None = None  # when Central issued that key
+    error: str | None = None        # e.g. "Unintelligible messages" (wrong key), else None
 
 
 # Bezpieczna wątkowo tabela stacji. Metody zwracają powód odmowy (str) albo None/True.
@@ -35,12 +36,16 @@ class Station:
 class StationTable:
     """Thread-safe table of stations. Every access goes through the lock."""
 
-    # Buduje tabelę z wierszy bazy (db.list_credentials); na starcie każda stacja jest
-    # DISCONNECTED, dopóki jej monitor się nie połączy.
-    def __init__(self, rows: list[sqlite3.Row]) -> None:
+    # Buduje tabelę z wierszy bazy (db.list_credentials) i kluczy stacji (db.list_keys);
+    # na starcie każda stacja jest DISCONNECTED, dopóki jej monitor się nie połączy.
+    def __init__(self, rows: list[sqlite3.Row], keys: dict[str, sqlite3.Row]) -> None:
         self._lock = threading.Lock()
         # PDF step 1: known from the DB, but DISCONNECTED until they connect
         self._stations = {r["id"]: Station(r["id"], r["location"], r["region"]) for r in rows}
+        for station in self._stations.values():
+            if station.id in keys:
+                station.key = keys[station.id]["key"]
+                station.key_created = keys[station.id]["created"]
 
     # Wołana przez server.handle_monitor po udanym AUTH. Stacja startuje jako LEAK
     # (silnik jeszcze nie potwierdził zdrowia); monitor potem wyśle RECOVERED -> AVAILABLE.
@@ -199,6 +204,24 @@ class StationTable:
             station = self._stations.get(ws_id)
             return station.region if station else None
 
+    # Klucz stacji albo None (nieznana stacja / bez klucza). Central szyfruje nim
+    # komendy (wm.ws.commands) i odszyfrowuje zdarzenia stacji (wm.ws.events).
+    def key_of(self, ws_id: str) -> str | None:
+        with self._lock:
+            station = self._stations.get(ws_id)
+            return station.key if station else None
+
+    # Ustawia (tekst) albo kasuje (None) błąd stacji. True tylko przy ZMIANIE, żeby
+    # kafka_handler wypisał i zapisał w audycie błąd raz, a nie przy każdej wiadomości.
+    def set_error(self, ws_id: str, error: str | None) -> bool:
+        with self._lock:
+            station = self._stations.get(ws_id)
+            if station is None or station.error == error:
+                return False
+            station.error = error
+        self.print_table()
+        return True
+
     # Posortowane ID wszystkich stacji – admin.run_command używa ich dla celu "all".
     def ids(self) -> list[str]:
         with self._lock:
@@ -222,7 +245,8 @@ class StationTable:
                      "operator_id": s.operator_id, "request_id": s.request_id,
                      "flow": s.flow, "volume": s.volume,
                      "key": (f"issued {s.key_created} ({fingerprint(s.key)})" if s.key
-                             else "none")}
+                             else "none"),
+                     "error": s.error}
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]
 
     # Wypisuje tabelę stacji w terminalu Central – wołana po każdej zmianie stanu.
@@ -232,5 +256,6 @@ class StationTable:
                      f"key {fingerprint(s.key) if s.key else '-':<8}  {s.location}"
                      + (f"  [request {s.request_id} by {s.operator_id}]"
                         if s.state == WSState.WATERING else "")
+                     + (f"  !! {s.error}" if s.error else "")
                      for s in sorted(self._stations.values(), key=lambda s: s.id)]
         print("\n".join(["[WM_Central] stations:", *lines]))

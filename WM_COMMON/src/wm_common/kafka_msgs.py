@@ -21,8 +21,12 @@ wm.ws.events         ws_id        WM_WS_E            WM_Central  TELEMETRY, FINI
 Every topic has one partition per region (partition i = REGIONS[i]); a message goes to
 the partition of the region it concerns. The FO and the engine read only their region's
 partition (assign); Central reads them all (subscribe). The FO never reads wm.ws.*:
-Central relays what an operator needs (in Release 2 wm.ws.* will be encrypted with keys
-the FO does not have).
+Central relays what an operator needs.
+
+Release 2: wm.ws.* is encrypted. The value of every message there is the whole JSON
+encrypted with the station's own key (Fernet, wm_common.crypto); the Kafka key (ws_id)
+stays readable, so the receiver knows which station's key opens it. wm.fo.* stays JSON
+(the FO has no keys).
 
 Every message value is a JSON object with a "type" field, e.g.
     {"type": "IRRIGATION_REQUEST", "request_id": "a1b2", "operator_id": "OP1",
@@ -45,6 +49,7 @@ from confluent_kafka import (
 )
 from confluent_kafka.admin import AdminClient, NewPartitions, NewTopic
 
+from wm_common import crypto
 from wm_common.regions import REGIONS
 
 # Nazwy 4 tematów: wm.fo.* to rozmowa z operatorami, wm.ws.* to rozmowa ze stacjami.
@@ -53,6 +58,17 @@ FO_NOTIFICATIONS = "wm.fo.notifications"
 WS_COMMANDS = "wm.ws.commands"
 WS_EVENTS = "wm.ws.events"
 TOPICS = (FO_REQUESTS, FO_NOTIFICATIONS, WS_COMMANDS, WS_EVENTS)
+# Release 2: tematy stacji są szyfrowane kluczem stacji (klucz Kafki = ws_id)
+SECURE_TOPICS = (WS_COMMANDS, WS_EVENTS)
+
+
+# Zaszyfrowanej wiadomości nie da się odczytać kluczem, który mamy dla stacji `key`
+# (inny klucz po drugiej stronie albo zmienione bajty). Rzuca ją poll_with_topic(),
+# żeby odbiorca mógł zgłosić "Unintelligible messages" – Central wie z `key`, która stacja.
+class UnintelligibleMessage(crypto.Unintelligible):
+    def __init__(self, topic: str, key: str) -> None:
+        super().__init__(f"{topic}: message about {key} can't be decrypted")
+        self.topic, self.key = topic, key
 
 
 # Pole "type" w każdym JSON-ie – po nim odbiorca wybiera, co zrobić
@@ -109,10 +125,12 @@ def partition_of(region: str) -> int:
 
 
 # Słownik pól -> bajty JSON z dopisanym polem "type". Używana przez publish().
-# To jedyne miejsce, gdzie wiadomość staje się bajtami (w Release 2 dojdzie tu szyfrowanie).
-def encode(msg_type: MsgType, **fields) -> bytes:
+# To jedyne miejsce, gdzie wiadomość staje się bajtami. Z `secret` (klucz stacji) cały
+# JSON jest szyfrowany (crypto.encrypt) – tak idą wiadomości w wm.ws.*.
+def encode(msg_type: MsgType, /, secret: str | None = None, **fields) -> bytes:
     """encode(MsgType.STOP, ws_id="WS1") -> b'{"type": "STOP", "ws_id": "WS1"}'"""
-    return json.dumps({"type": msg_type, **fields}).encode()
+    text = json.dumps({"type": msg_type, **fields})
+    return (crypto.encrypt(secret, text) if secret else text).encode()
 
 
 # Bajty JSON -> słownik; "type" zamieniany na MsgType (nieznany typ -> ValueError).
@@ -129,6 +147,8 @@ def decode(raw: bytes) -> dict:
 # wybieramy sami (partition=), więc nie zależy ona od skrótu (hash) klucza.
 # "/" = parametry przed nim są TYLKO pozycyjne, więc pole wiadomości też może nazywać się
 # region (region=... trafia do **fields, a nie do parametru, który wybiera partycję).
+# `secret` = klucz stacji `key`; w tematach wm.ws.* jest obowiązkowy – bez niego
+# ValueError, bo jawna wiadomość w zaszyfrowanym temacie byłaby dziurą.
 def publish(
     producer: Producer,
     topic: str,
@@ -136,18 +156,25 @@ def publish(
     key: str,
     msg_type: MsgType,
     /,
+    secret: str | None = None,
     **fields,
 ) -> None:  # / = positional-only parameters (pyrefly)
-    """Send one message to `region`'s partition and wait until Kafka has stored it."""
+    """Send one message to `region`'s partition and wait until Kafka has stored it.
+    Messages in SECURE_TOPICS are encrypted with `secret`, the station's key."""
+    if topic in SECURE_TOPICS and not secret:
+        raise ValueError(f"{topic} is encrypted, but there is no key for {key}")
     producer.produce(
-        topic, key=key, value=encode(msg_type, **fields), partition=partition_of(region)
+        topic, key=key, value=encode(msg_type, secret=secret, **fields),
+        partition=partition_of(region),
     )
     producer.flush()
 
 
-# Jedna odebrana wiadomość: temat, treść i wiek (ile sekund temu została wysłana).
+# Jedna odebrana wiadomość: temat, klucz Kafki (ws_id / operator_id), treść i wiek
+# (ile sekund temu została wysłana).
 class Received(NamedTuple):
     topic: str
+    key: str
     msg: dict
     age: float  # seconds since the producer sent it (Kafka stores the send time)
 
@@ -157,15 +184,31 @@ class Received(NamedTuple):
 # gdzie indziej niż prośba z wm.ws.events (z menu silnika). Wiek też: po restarcie
 # Central czyta zaległości i stare prośby musi odrzucić. Błędy Kafki i "śmieci"
 # są pomijane, więc pętle wywołujące nie muszą ich obsługiwać.
-def poll_with_topic(consumer: Consumer, timeout: float = 1.0) -> Received | None:
+# Release 2: wiadomość z wm.ws.* najpierw odszyfrowujemy kluczem stacji, który podaje
+# funkcja `secret_of(klucz Kafki)`. Zwraca ona None, gdy wiadomość nas nie dotyczy (silnik:
+# inna stacja) albo nie znamy klucza – wtedy wiadomość pomijamy. Zły klucz albo zmienione
+# bajty -> UnintelligibleMessage (to wywołujący decyduje, jak zgłosić błąd).
+def poll_with_topic(consumer: Consumer, timeout: float = 1.0,
+                    secret_of=None) -> Received | None:
     """Wait up to `timeout` s for the next message. Returns it with its topic and age,
-    or None if nothing arrived (empty, Kafka errors and garbage messages are skipped too)."""
+    or None if nothing arrived (empty, Kafka errors and garbage messages are skipped too).
+    Raises UnintelligibleMessage if an encrypted message can't be decrypted."""
     raw = consumer.poll(timeout)
     if raw is None or raw.error():
         return None
     value, topic = raw.value(), raw.topic()
     if value is None or topic is None:
         return None
+    raw_key = raw.key()  # bytes (or None when the producer gave no key)
+    key = raw_key.decode() if isinstance(raw_key, bytes) else (raw_key or "")
+    if topic in SECURE_TOPICS:
+        secret = secret_of(key) if secret_of else None
+        if secret is None:
+            return None  # not for us, or a station whose key we don't have
+        try:
+            value = crypto.decrypt(secret, value.decode()).encode()
+        except (crypto.Unintelligible, UnicodeDecodeError) as e:
+            raise UnintelligibleMessage(topic, key) from e
     try:
         msg = decode(value)
     except (ValueError, KeyError) as e:
@@ -174,12 +217,12 @@ def poll_with_topic(consumer: Consumer, timeout: float = 1.0) -> Received | None
     # timestamp() = (type, milliseconds); the producer sets it when sending
     _, sent_ms = raw.timestamp()
     age = max(0.0, time.time() - sent_ms / 1000) if sent_ms > 0 else 0.0
-    return Received(topic, msg, age)
+    return Received(topic, key, msg, age)
 
 
 # Sama treść – dla tych, którzy czytają jeden temat (FO, silnik).
-def poll(consumer: Consumer, timeout: float = 1.0) -> dict | None:
-    received = poll_with_topic(consumer, timeout)
+def poll(consumer: Consumer, timeout: float = 1.0, secret_of=None) -> dict | None:
+    received = poll_with_topic(consumer, timeout, secret_of)
     return received.msg if received else None
 
 

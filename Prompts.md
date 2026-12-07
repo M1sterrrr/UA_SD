@@ -53,3 +53,5 @@ add r = register, d = unregister, s = status but also show the registry line. if
 central shouldnt keep a hardcoded stations table anymore. stations register in WM_Registry, so on AUTH central has to ask the registry if the token is legit. sketch how that should work before we code it
 
 go through the whole repo and find every place that still assumes the old authentication shape or that should show/store the key. Then make those changes: Central issues/persists the key, puts it in the AUTH OK reply, monitor and engine carry it through IDENTIFY, and anywhere we log or show it use a fingerprint instead of the raw key. Don't invent extra features beyond that.
+
+encrypt the kafka traffic between central and the stations with each station’s key (the one we already issue after auth). find every place that publishes or reads station kafka messages and wire encrypt/decrypt in, including decrypt failures shown somehow. no extra features.

@@ -77,7 +77,7 @@ def handle_report(
     if msg.op == OpCode.LEAK and previous == WSState.WATERING and region is not None:
         # a fault during irrigation: make sure the engine closes the valve
         km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.STOP,
-                   ws_id=ws_id, reason=km.EndReason.LEAK)
+                   secret=table.key_of(ws_id), ws_id=ws_id, reason=km.EndReason.LEAK)
         interrupted = table.interrupt(ws_id)
         if interrupted is not None:
             rid, operator_id = interrupted

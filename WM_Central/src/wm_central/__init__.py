@@ -51,8 +51,9 @@ def run() -> None:
     conn = db.connect()
     if not db.has_operators(conn):  # brand-new database (e.g. a fresh cloud container)
         seed.main()
-    # stations verified before (cache): shown as DISCONNECTED until their monitor comes
-    table = StationTable(db.list_credentials(conn))
+    # stations verified before (cache): shown as DISCONNECTED until their monitor comes;
+    # with their keys, to decrypt what they sent while Central was down
+    table = StationTable(db.list_credentials(conn), db.list_keys(conn))
     conn.close()
     print(f"[WM_Central] database {db.DB_PATH} loaded, WM_Registry at {registry.REGISTRY_URL}")
     table.print_table()

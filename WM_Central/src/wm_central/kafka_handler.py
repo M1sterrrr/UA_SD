@@ -5,6 +5,9 @@
 # (FO nie czyta tematów stacji). Drugi wątek, broadcast_stations(), co 2 s rozsyła listę
 # stacji. Każda wiadomość idzie do partycji swojego regionu. Grupa konsumenta jest trwała:
 # po restarcie Central najpierw czyta to, co przegapił (np. FINISHED wysłany w czasie awarii).
+# Release 2: wm.ws.* jest zaszyfrowane kluczem stacji (table.key_of): komendy szyfrujemy,
+# zdarzenia odszyfrowujemy; wiadomość, której nie da się odszyfrować -> błąd stacji
+# "Unintelligible messages" (dashboard, terminal, audyt). Do FO wszystko idzie jawnie.
 """CENTRAL's Kafka side: answers irrigation requests and follows station telemetry."""
 
 import sqlite3
@@ -55,20 +58,21 @@ def audit_request(msg: dict, origin: str, verdict: str, reason: str = "") -> Non
 # Wysyła REQUEST_STATUS (RECEIVED/AUTHORIZED/DENIED) temu, kto prosił: prośba z menu
 # silnika (przyszła z wm.ws.events) -> odpowiedź w wm.ws.commands dla tej stacji;
 # prośba FO albo admina -> wm.fo.notifications dla operatora. Partycja = region prośby
-# (region operatora albo stacji, z której prosi).
-def notify(producer: Producer, msg: dict, origin: str, status: km.Status,
-           reason: str = "") -> None:
+# (region operatora albo stacji, z której prosi). Do stacji – zaszyfrowane jej kluczem.
+def notify(producer: Producer, table: StationTable, msg: dict, origin: str,
+           status: km.Status, reason: str = "") -> None:
     """Send a REQUEST_STATUS about request `msg` back to whoever asked."""
     if origin == km.WS_EVENTS:  # asked at the station itself (engine menu "w")
-        topic, key = km.WS_COMMANDS, msg["ws_id"]
+        topic, key, secret = km.WS_COMMANDS, msg["ws_id"], table.key_of(msg["ws_id"])
     else:
-        topic, key = km.FO_NOTIFICATIONS, msg["operator_id"]
+        topic, key, secret = km.FO_NOTIFICATIONS, msg["operator_id"], None
     km.publish(
         producer,
         topic,
         msg["region"],
         key,
         km.MsgType.REQUEST_STATUS,
+        secret=secret,
         request_id=msg["request_id"],
         operator_id=msg["operator_id"],
         ws_id=msg["ws_id"],
@@ -114,7 +118,7 @@ def handle_request(
         f"[WM_Central] request {rid}: operator {msg['operator_id']} "
         f"({msg['region']}) wants {msg['ws_id']} for {msg['duration']} s"
     )
-    notify(producer, msg, origin, km.Status.RECEIVED)
+    notify(producer, table, msg, origin, km.Status.RECEIVED)
 
     # reserve() runs only if the other checks passed ("or" stops at the first reason)
     reason = check_request(msg, age, db_conn) or table.reserve(
@@ -122,7 +126,7 @@ def handle_request(
     )
     if reason:
         print(f"[WM_Central] request {rid} DENIED: {reason}")
-        notify(producer, msg, origin, km.Status.DENIED, reason)
+        notify(producer, table, msg, origin, km.Status.DENIED, reason)
         remember(msg, f"DENIED: {reason}")
         audit_request(msg, origin, "DENIED", reason)
         return
@@ -136,13 +140,14 @@ def handle_request(
         msg["region"],
         msg["ws_id"],
         km.MsgType.START,
+        secret=table.key_of(msg["ws_id"]),
         ws_id=msg["ws_id"],
         request_id=rid,
         operator_id=msg["operator_id"],
         duration=msg["duration"],
     )
     print(f"[WM_Central] request {rid} AUTHORIZED, START sent to {msg['ws_id']}")
-    notify(producer, msg, origin, km.Status.AUTHORIZED)
+    notify(producer, table, msg, origin, km.Status.AUTHORIZED)
     remember(msg, "AUTHORIZED")
     audit_request(msg, origin, "AUTHORIZED")
 
@@ -219,6 +224,23 @@ def handle_finished(msg: dict, table: StationTable, db_conn: sqlite3.Connection,
         relay_to_operator(msg, table, producer)
 
 
+# Wiadomości stacji `ws_id` nie da się odszyfrować (inny klucz po jej stronie albo zmienione
+# bajty): błąd widoczny na dashboardzie i w terminalu, w audycie – raz, przy pierwszej.
+def unintelligible(ws_id: str, table: StationTable) -> None:
+    error = f"Unable to connect to WS {ws_id}. Unintelligible messages."
+    if table.set_error(ws_id, error):
+        print(f"[WM_Central] {error}")
+        audit.event(ws_id, audit.UNKNOWN_IP, "UNINTELLIGIBLE",
+                    f"{km.WS_EVENTS} message can't be decrypted with the station's key")
+
+
+# Wiadomość stacji znowu dała się odszyfrować: błąd znika sam (klucze znowu się zgadzają).
+def intelligible(ws_id: str, table: StationTable) -> None:
+    if table.set_error(ws_id, None):
+        print(f"[WM_Central] {ws_id}: messages can be decrypted again")
+        audit.event(ws_id, audit.UNKNOWN_IP, "INTELLIGIBLE", "station's messages readable again")
+
+
 BROADCAST_INTERVAL = 2.0  # seconds between station lists sent to the operators
 
 
@@ -268,7 +290,8 @@ def connect_consumer(broker: tuple[str, int]) -> Consumer:
 # Wątek: w nieskończonej pętli km.poll_with_topic() i rozdział wiadomości po typie na
 # handle_request / handle_telemetry / handle_finished. Ma własne połączenie z bazą.
 # Brak pola (KeyError) albo zły region (ValueError) nie zabija pętli – wiadomość
-# jest pomijana.
+# jest pomijana. Wiadomości wm.ws.events odszyfrowuje klucz stacji z tabeli (table.key_of,
+# klucz Kafki = ws_id); nieodszyfrowana -> unintelligible(), odszyfrowana -> intelligible().
 def consume(broker: tuple[str, int], table: StationTable, producer: Producer) -> None:
     """Runs in its own thread: read requests and station events forever."""
     db_conn = db.connect()  # this thread's own DB connection
@@ -276,9 +299,15 @@ def consume(broker: tuple[str, int], table: StationTable, producer: Producer) ->
     print(f"[WM_Central] listening on Kafka topics {km.FO_REQUESTS}, {km.WS_EVENTS}")
     try:
         while True:
-            received = km.poll_with_topic(consumer)
+            try:
+                received = km.poll_with_topic(consumer, secret_of=table.key_of)
+            except km.UnintelligibleMessage as e:
+                unintelligible(e.key, table)
+                continue
             if received is None:
                 continue
+            if received.topic == km.WS_EVENTS:
+                intelligible(received.key, table)
             msg = received.msg
             try:
                 if msg["type"] == km.MsgType.IRRIGATION_REQUEST:

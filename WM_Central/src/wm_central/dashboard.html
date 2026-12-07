@@ -40,6 +40,7 @@
   .card .id { font-size: 20px; font-weight: 700; }
   .card .loc { opacity: .9; }
   .card .key { opacity: .8; font-size: .8em; }
+  .card .error { font-weight: bold; color: #ffe066; }
   .card .state { margin-top: 6px; font-weight: 600; letter-spacing: .03em; }
   /* always reserve these two lines, so a card that starts watering doesn't grow
      and push the buttons away from under the mouse */
@@ -115,6 +116,7 @@ function makeCard(id) {
   card.innerHTML = `
     <div class="id"></div><div class="loc"></div><div class="state"></div>
     <div class="live"></div><div class="op"></div><div class="key"></div>
+    <div class="error"></div>
     <div class="buttons">
       <button data-cmd="start" data-ws="${esc(id)}">Start</button>
       <button data-cmd="block" data-ws="${esc(id)}">Block</button>
@@ -138,6 +140,7 @@ function updateCard(s) {
     watering ? `${s.flow.toFixed(1)} L/min · ${s.volume.toFixed(2)} L` : "";
   card.querySelector(".op").textContent = watering ? `operator ${s.operator_id}` : "";
   card.querySelector(".key").textContent = `key: ${s.key}`;  // date + fingerprint only
+  card.querySelector(".error").textContent = s.error ?? "";    // e.g. Unintelligible messages
 }
 
 // jeden wiersz tabeli "Activation requests" (dane z kafka_handler.recent_requests)

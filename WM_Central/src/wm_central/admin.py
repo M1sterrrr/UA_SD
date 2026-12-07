@@ -43,7 +43,8 @@ def block(table: StationTable, producer: Producer, ws_id: str) -> str:
         return f"{ws_id}: can't block ({reason})"
     region = table.region_of(ws_id)
     assert region is not None  # block() succeeded, so the station exists
-    km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.BLOCK, ws_id=ws_id)
+    km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.BLOCK,
+               secret=table.key_of(ws_id), ws_id=ws_id)
     return f"{ws_id}: blocked"
 
 
@@ -54,7 +55,8 @@ def activate(table: StationTable, producer: Producer, ws_id: str) -> str:
         return f"{ws_id}: can't activate ({reason})"
     region = table.region_of(ws_id)
     assert region is not None  # activate() succeeded, so the station exists
-    km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.ACTIVATE, ws_id=ws_id)
+    km.publish(producer, km.WS_COMMANDS, region, ws_id, km.MsgType.ACTIVATE,
+               secret=table.key_of(ws_id), ws_id=ws_id)
     return f"{ws_id}: activated"
 
 

@@ -76,7 +76,7 @@ def request_watering(producer: Producer, me: EngineState, words: list[str]) -> N
         return
     request_id = km.new_request_id()
     km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.IRRIGATION_REQUEST,
-               request_id=request_id, operator_id=operator_id,
+               secret=me.key, request_id=request_id, operator_id=operator_id,
                ws_id=me.ws_id, duration=duration, region=me.region, ip=my_ip())
     print(f"[WM_WS_E] request {request_id} sent to Central: {duration} s for {operator_id}")
 
@@ -172,7 +172,7 @@ def water(producer: Producer, msg: dict, me: EngineState,
         flow = round(random.uniform(18, 22), 1)  # L/min, a slightly noisy sensor
         volume += flow / 60  # litres that flowed during this one second
         km.publish(producer, km.WS_EVENTS, region, ws_id, km.MsgType.TELEMETRY,
-                   ws_id=ws_id, request_id=rid, operator_id=op, flow=flow,
+                   secret=me.key, ws_id=ws_id, request_id=rid, operator_id=op, flow=flow,
                    volume=round(volume, 2), elapsed=elapsed)
         print(f"[WM_WS_E] {flow} L/min, {volume:.2f} L ({elapsed}/{duration} s)")
         save_watering(saved | {"elapsed": elapsed, "volume": round(volume, 2)})
@@ -186,7 +186,7 @@ def water(producer: Producer, msg: dict, me: EngineState,
     else:
         reason = km.EndReason.TIME_LIMIT
     km.publish(producer, km.WS_EVENTS, region, ws_id, km.MsgType.FINISHED,
-               ws_id=ws_id, request_id=rid, operator_id=op, volume=round(volume, 2),
+               secret=me.key, ws_id=ws_id, request_id=rid, operator_id=op, volume=round(volume, 2),
                duration=elapsed, reason=reason)
     forget_watering(ws_id)  # only now: a crash before this line resends FINISHED
     me.watering.clear()
@@ -209,7 +209,7 @@ def resume_watering(producer: Producer, me: EngineState) -> None:
     print(f"[WM_WS_E] unfinished irrigation {saved['request_id']} found "
           f"({elapsed}/{saved['duration']} s, {volume} L): resuming it")
     km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.RESUMED,
-               ws_id=me.ws_id, request_id=saved["request_id"],
+               secret=me.key, ws_id=me.ws_id, request_id=saved["request_id"],
                operator_id=saved["operator_id"], duration=saved["duration"],
                elapsed=elapsed, volume=volume)
     me.watering.set()  # at once, so a quick second IDENTIFY can't resume it twice
@@ -246,11 +246,18 @@ def handle_command(msg: dict, producer: Producer, me: EngineState) -> None:
 # przypisuje sobie partycję tego regionu w wm.ws.commands (assign_region) i ustawia
 # `listening`. Potem czyta komendy, zostawia tylko te z naszym ws_id (partycja ma
 # cały region) i przekazuje je do handle_command. Kończy się, gdy run() ustawi `stop`.
+# Release 2: komendy są zaszyfrowane kluczem stacji. Wiadomość innej stacji (klucz Kafki
+# != nasze ws_id) pomijamy, zanim spróbujemy ją odszyfrować (our_key zwraca None);
+# naszej, której nie da się odszyfrować -> "Unintelligible messages with WM_Central."
 def command_loop(consumer: Consumer, producer: Producer, me: EngineState,
                  stop: threading.Event) -> None:
     """Runs in its own thread: read commands and request answers, keep only ours.
     This thread owns the consumer, so it is also the one that closes it."""
     assigned = None  # the region whose partition we read
+
+    def our_key(ws_id: str) -> str | None:  # only our own station's messages
+        return me.key if ws_id == me.ws_id else None
+
     try:
         while not stop.is_set():
             if me.region is not None and me.region != assigned:
@@ -263,7 +270,12 @@ def command_loop(consumer: Consumer, producer: Producer, me: EngineState,
                 assigned = me.region
                 me.listening.set()
                 print(f"[WM_WS_E] listening on {km.WS_COMMANDS}, partition of {assigned}")
-            msg = km.poll(consumer, 0.5)
+            try:
+                msg = km.poll(consumer, 0.5, our_key)
+            except km.UnintelligibleMessage:
+                print("[WM_WS_E] Unintelligible messages with WM_Central "
+                      "(a command can't be decrypted with our key)")
+                continue
             if msg is None or me.ws_id is None or msg.get("ws_id") != me.ws_id:
                 continue  # nothing, not identified yet, or another station's command
             try:

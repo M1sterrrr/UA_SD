@@ -232,8 +232,8 @@ def run() -> None:
     db.connect().close()  # create the database file and table now, not on the 1st request
     httpd = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(api_key))
     # a client that fails the TLS handshake: one line instead of a whole traceback
-    httpd.handle_error = lambda request, address: print(
-        f"[WM_Registry] {address[0]}: connection failed (not HTTPS / untrusted certificate?)")
+    httpd.handle_error = lambda request, client_address: print(
+        f"[WM_Registry] {client_address[0]}: connection failed (not HTTPS / untrusted certificate?)")
     cert, key = os.environ.get("WM_TLS_CERT"), os.environ.get("WM_TLS_KEY")
     if cert and key:
         use_tls(httpd, cert, key)

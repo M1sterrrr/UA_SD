@@ -116,6 +116,13 @@ def station_key(conn: sqlite3.Connection, ws_id: str) -> sqlite3.Row:
     return row
 
 
+# Klucze wszystkich stacji: {ws_id: wiersz}. run() wkłada je do StationTable na starcie,
+# żeby Central po restarcie od razu umiał odszyfrować zaległe wiadomości stacji
+# (np. FINISHED wysłany, gdy Central nie działał), zanim ich monitory się połączą.
+def list_keys(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    return {row["ws_id"]: row for row in conn.execute("SELECT * FROM ws_keys")}
+
+
 # Wiersz operatora albo None. kafka_handler.check_request sprawdza nią, czy prośba
 # pochodzi od znanego operatora.
 def get_operator(conn: sqlite3.Connection, op_id: str) -> sqlite3.Row | None:
