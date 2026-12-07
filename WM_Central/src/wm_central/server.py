@@ -3,8 +3,13 @@
 # (registry.verify, z kopią w bazie na wypadek awarii Registry) -> OK#<lokalizacja>#<region>,
 # potem w pętli PING (co 2 s), LEAK albo RECOVERED. Cisza dłuższa niż 6 s
 # = monitor zniknął -> stacja DISCONNECTED.
+# Release 2: całe połączenie idzie przez TLS (moduł ssl, certyfikat z certs/make_certs.sh),
+# więc token z AUTH i wszystko po nim jest zaszyfrowane. SSLSocket ma te same recv/sendall
+# co zwykłe gniazdo, więc protocol.py i messages.py zostają bez zmian.
 """CENTRAL's socket server: one thread per connected WM_WS_M."""
+import os
 import socket
+import ssl
 import threading
 
 from confluent_kafka import Producer
@@ -90,13 +95,25 @@ def handle_report(
 # się skończy (rozłączenie, błąd albo timeout). Audyt: AUTH_OK / AUTH_FAILED, każda
 # wiadomość inna niż PING (LEAK, RECOVERED) i DISCONNECTED – zawsze z IP monitora.
 def handle_monitor(
-    conn: socket.socket, addr: tuple, table: StationTable, producer: Producer
+    conn: socket.socket, addr: tuple, table: StationTable, producer: Producer,
+    tls: ssl.SSLContext,
 ) -> None:
     """Runs in its own thread for the whole life of one monitor connection."""
     ip = addr[0]  # until AUTH tells us the monitor's own IP
+    # TLS handshake here, in this monitor's own thread: a slow or broken client can't
+    # block the main thread that accepts everyone else. From now on `conn` is the
+    # encrypted socket (wrap_socket takes over the plain one).
+    try:
+        conn.settimeout(AUTH_TIMEOUT)  # also limits the handshake
+        conn = tls.wrap_socket(conn, server_side=True)
+    except (ssl.SSLError, OSError) as e:  # not TLS at all (e.g. plain nc), or timed out
+        reason = getattr(e, "reason", None) or e
+        print(f"[WM_Central] TLS handshake with {addr} failed ({reason})")
+        audit.event("?", ip, "TLS_FAILED", f"handshake failed: {reason}")
+        conn.close()
+        return
     with conn:
         try:
-            conn.settimeout(AUTH_TIMEOUT)
             station = authenticate(conn, ip)
             if station is None:
                 return
@@ -128,19 +145,33 @@ def handle_monitor(
             print(f"[WM_Central] connection from {addr} closed ({e})")
 
 
+# Kontekst TLS serwera: certyfikat i klucz prywatny z WM_TLS_CERT / WM_TLS_KEY
+# (te same pliki co Registry). Bez nich Central nie startuje: na gnieździe 5500 nikt
+# poza nami nie zrobi TLS (na Railway proxy TCP przekazuje surowe bajty).
+def tls_context() -> ssl.SSLContext:
+    cert, key = os.environ.get("WM_TLS_CERT"), os.environ.get("WM_TLS_KEY")
+    if not cert or not key:
+        raise SystemExit("[WM_Central] set WM_TLS_CERT and WM_TLS_KEY (certs/make_certs.sh): "
+                         "the monitors' socket is TLS-only")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)  # TLS 1.2+ only, safe defaults
+    context.load_cert_chain(cert, key)
+    return context
+
+
 # Główna pętla Central (wątek główny): nasłuchuje na porcie (domyślnie 5500) i dla
-# każdego nowego monitora startuje wątek handle_monitor. SO_REUSEADDR pozwala od razu
-# ponownie zająć port po restarcie programu.
+# każdego nowego monitora startuje wątek handle_monitor (tam dopiero TLS). SO_REUSEADDR
+# pozwala od razu ponownie zająć port po restarcie programu.
 def serve(port: int, table: StationTable, producer: Producer) -> None:
     """Accept monitors forever, each one in a new thread."""
+    tls = tls_context()
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("0.0.0.0", port))
     server.listen()
-    print(f"[WM_Central] waiting for monitors on port {port}")
+    print(f"[WM_Central] waiting for monitors on port {port} (TLS)")
 
     while True:
         conn, addr = server.accept()
         threading.Thread(
-            target=handle_monitor, args=(conn, addr, table, producer), daemon=True
+            target=handle_monitor, args=(conn, addr, table, producer, tls), daemon=True
         ).start()

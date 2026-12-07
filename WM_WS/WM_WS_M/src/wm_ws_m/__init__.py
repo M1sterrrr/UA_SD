@@ -9,6 +9,7 @@
 import argparse
 import os
 import socket
+import ssl
 import threading
 import time
 
@@ -40,10 +41,15 @@ class CentralLink:
 
     # Zapamiętuje adres Central, ID stacji i klienta Registry (skąd bierze token);
     # samo połączenie powstaje dopiero w connect().
-    def __init__(self, address: tuple[str, int], ws_id: str, registry: RegistryClient) -> None:
+    # `ca` = plik certyfikatu, któremu ufamy (ten sam cert.pem co dla Registry).
+    def __init__(self, address: tuple[str, int], ws_id: str, registry: RegistryClient,
+                 ca: str | None) -> None:
         self.address = address
         self.ws_id = ws_id
         self.registry = registry
+        # TLS (Release 2): sprawdza certyfikat Central i to, że jest wystawiony na nazwę,
+        # pod którą się łączymy (np. localhost, central) – inaczej połączenie się nie uda
+        self.tls = ssl.create_default_context(cafile=ca)
         self.sock: socket.socket | None = None
         self.location = ""
         self.region = ""
@@ -67,10 +73,12 @@ class CentralLink:
                 self.registry.registered.wait()  # until the menu's "r" succeeds
                 continue
             try:
-                sock = socket.create_connection(self.address, timeout=AUTH_TIMEOUT)
+                plain = socket.create_connection(self.address, timeout=AUTH_TIMEOUT)
+                # TLS handshake; a wrong/untrusted certificate raises ssl.SSLError (an OSError)
+                sock = self.tls.wrap_socket(plain, server_hostname=self.address[0])
                 send(sock, Message(OpCode.AUTH, [self.ws_id, token, my_ip()]))
                 reply = recv(sock)
-            except (OSError, ValueError) as e:  # refused, timed out, or not our protocol
+            except (OSError, ValueError) as e:  # refused, timed out, TLS, not our protocol
                 print(f"[WM_WS_M] Unable to connect to WM_Central ({e}), "
                       f"retrying in {RETRY_DELAY:.0f} s")
                 time.sleep(RETRY_DELAY)
@@ -275,7 +283,8 @@ def run() -> None:
     parser.add_argument("--registry-key", default=env("WM_REGISTRY_KEY"),
                         help="secret for the X-Registry-Key header (default: $WM_REGISTRY_KEY)")
     parser.add_argument("--ca", default=env("WM_TLS_CA"),
-                        help="certificate file to trust, e.g. certs/cert.pem (default: $WM_TLS_CA)")
+                        help="certificate file to trust for WM_Registry and WM_Central, "
+                             "e.g. certs/cert.pem (default: $WM_TLS_CA)")
     parser.add_argument("--location", default=env("WM_LOCATION"),
                         help="city of the station, for registration (default: $WM_LOCATION)")
     parser.add_argument("--region", type=str.upper, choices=REGIONS, default=env("WM_REGION"),
@@ -285,7 +294,7 @@ def run() -> None:
         parser.error("no Registry key: pass --registry-key or set WM_REGISTRY_KEY")
 
     registry = RegistryClient(args.registry, args.registry_key, args.ca, args.ws_id)
-    central = CentralLink(args.central, args.ws_id, registry)
+    central = CentralLink(args.central, args.ws_id, registry, args.ca)
     slot = EngineSlot()
     threading.Thread(target=keyboard_loop,
                      args=(central, slot, registry, args.location, args.region),
