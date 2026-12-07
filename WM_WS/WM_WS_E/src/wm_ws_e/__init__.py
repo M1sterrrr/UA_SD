@@ -16,6 +16,7 @@ from confluent_kafka import Consumer, KafkaException, Producer
 
 from wm_common import kafka_msgs as km
 from wm_common.cli import host_port, my_ip
+from wm_common.crypto import fingerprint
 from wm_common.messages import CENTRAL_DOWN, Message, OpCode, recv, send
 
 
@@ -23,7 +24,7 @@ from wm_common.messages import CENTRAL_DOWN, Message, OpCode, recv, send
 # (set/clear/is_set/wait): fault = awaria z menu "f", stop_watering = przerwij podlewanie,
 # out_of_service = zablokowany przez Central (BLOCK, aż do ACTIVATE), listening = wątek
 # Kafki czyta już partycję naszego regionu, supervised = monitor jest podłączony.
-# ws_id, lokalizację i region ustawia monitor wiadomością IDENTIFY, a central_up
+# ws_id, lokalizację, region i klucz stacji ustawia monitor wiadomością IDENTIFY, a central_up
 # (czy monitor ma połączenie z Central) – każdą wiadomością HEALTH.
 class EngineState:
     """Everything the engine's threads share."""
@@ -32,6 +33,7 @@ class EngineState:
         self.ws_id: str | None = None  # set once by the monitor (IDENTIFY)
         self.location: str | None = None
         self.region: str | None = None  # the station's region (F2b: our Kafka partition)
+        self.key: str | None = None  # Release 2: symmetric key from Central (memory only)
         self.fault = threading.Event()  # menu "f": simulated fault (answer KO)
         self.stop_watering = threading.Event()  # menu "s": end the irrigation now
         self.out_of_service = threading.Event()  # Central's BLOCK (until ACTIVATE)
@@ -287,7 +289,7 @@ def update_central(me: EngineState, up: bool) -> None:
     me.central_up = up
 
 
-# Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id, lokalizację i region, czeka
+# Rozmowa z monitorem: IDENTIFY -> zapamiętuje ws_id, lokalizację, region i klucz, czeka
 # (max 2 s), aż wątek Kafki zacznie czytać partycję regionu, wznawia przerwane
 # podlewanie (resume_watering) i odpowiada OK – dzięki
 # temu monitor zgłosi nas jako zdrowych dopiero, gdy START na pewno do nas dotrze;
@@ -298,11 +300,12 @@ def monitor_loop(sock: socket.socket, me: EngineState, producer: Producer) -> No
     while True:
         msg = recv(sock)
         if msg.op == OpCode.IDENTIFY:
-            ws_id, location, region = msg.fields
+            ws_id, location, region, key = msg.fields
             if region != me.region:
                 me.listening.clear()  # a new region: the Kafka thread must switch partition
-            me.ws_id, me.location, me.region = ws_id, location, region
-            print(f"[WM_WS_E] I am station {me.ws_id} ({me.location}, region {me.region})")
+            me.ws_id, me.location, me.region, me.key = ws_id, location, region, key
+            print(f"[WM_WS_E] I am station {me.ws_id} ({me.location}, region {me.region}), "
+                  f"key from WM_Central {fingerprint(key)}")
             me.supervised.set()
             if not me.listening.wait(LISTEN_TIMEOUT):
                 print("[WM_WS_E] not listening on Kafka yet, Central's commands may be missed")

@@ -28,10 +28,10 @@ class OpCode(StrEnum):
     RECOVERED = "RECOVERED"  # RECOVERED#<ws_id>     "the fault is fixed"
     PING = "PING"            # PING#<ws_id>          "still alive" (heartbeat every few s)
     # WM_WS_M -> WM_WS_E
-    IDENTIFY = "IDENTIFY"    # IDENTIFY#<ws_id>#<location>#<region>   "this is who you are"
+    IDENTIFY = "IDENTIFY"    # IDENTIFY#<ws_id>#<location>#<region>#<key>  "this is who you are"
     HEALTH = "HEALTH"        # HEALTH#<UP|DOWN>      "are you OK? (and: is Central reachable)"
     # Replies (any direction)
-    OK = "OK"                # OK[#<info>]
+    OK = "OK"                # OK[#<info>]  (answer to AUTH: OK#<location>#<region>#<key>)
     KO = "KO"                # KO[#<reason>]
 
 

@@ -7,11 +7,12 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 
+from wm_common.crypto import fingerprint
 from wm_common.states import WSState
 
 
 # Dane jednej stacji: stałe (id, lokalizacja, region) i zmienne (stan, bieżąca prośba, przepływ,
-# objętość, flaga blokady). blocked to rozkaz Central, niezależny od zdrowia stacji:
+# objętość, flaga blokady, klucz symetryczny). blocked to rozkaz Central, niezależny od zdrowia stacji:
 # zablokowana stacja po naprawie pokazuje OUT_OF_SERVICE, a nie AVAILABLE.
 @dataclass
 class Station:
@@ -24,6 +25,8 @@ class Station:
     flow: float = 0.0               # L/min, latest telemetry
     volume: float = 0.0             # L since the irrigation started
     blocked: bool = False           # Central's order "out of service" (not a health state)
+    key: str | None = None          # Release 2: its symmetric key (db.ws_keys), after AUTH
+    key_created: str | None = None  # when Central issued that key
 
 
 # Bezpieczna wątkowo tabela stacji. Metody zwracają powód odmowy (str) albo None/True.
@@ -42,7 +45,8 @@ class StationTable:
     # Wołana przez server.handle_monitor po udanym AUTH. Stacja startuje jako LEAK
     # (silnik jeszcze nie potwierdził zdrowia); monitor potem wyśle RECOVERED -> AVAILABLE.
     # False, gdy stacja ma już połączony monitor. Blokada (blocked) przetrwa ponowne połączenie.
-    def connect(self, ws_id: str, location: str, region: str) -> bool:
+    # `key` = wiersz db.ws_keys tej stacji (klucz + data wydania).
+    def connect(self, ws_id: str, location: str, region: str, key: sqlite3.Row) -> bool:
         """Mark a station as connected. False if it is already connected.
         It starts as LEAK: its engine has not answered yet. The monitor sends
         RECOVERED once the engine's first health check is OK."""
@@ -52,7 +56,8 @@ class StationTable:
                 return False
             blocked = current.blocked if current else False  # a block survives reconnects
             self._stations[ws_id] = Station(ws_id, location, region, WSState.LEAK,
-                                            blocked=blocked)
+                                            blocked=blocked, key=key["key"],
+                                            key_created=key["created"])
         self.print_table()
         return True
 
@@ -208,19 +213,23 @@ class StationTable:
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]
 
     # Pełne dane stacji (z operatorem, przepływem, objętością) dla dashboardu
-    # (GET /api/state w dashboard.py).
+    # (GET /api/state w dashboard.py). Samego klucza NIE wysyłamy – tylko datę wydania
+    # i odcisk (crypto.fingerprint), żeby było widać, że każda stacja ma inny.
     def details(self) -> list[dict]:
         """Everything about every station, for Central's own dashboard."""
         with self._lock:
             return [{"id": s.id, "location": s.location, "region": s.region, "state": s.state,
                      "operator_id": s.operator_id, "request_id": s.request_id,
-                     "flow": s.flow, "volume": s.volume}
+                     "flow": s.flow, "volume": s.volume,
+                     "key": (f"issued {s.key_created} ({fingerprint(s.key)})" if s.key
+                             else "none")}
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]
 
     # Wypisuje tabelę stacji w terminalu Central – wołana po każdej zmianie stanu.
     def print_table(self) -> None:
         with self._lock:
-            lines = [f"[WM_Central]   {s.id:<5} {s.region:<7} {s.state:<15} {s.location}"
+            lines = [f"[WM_Central]   {s.id:<5} {s.region:<7} {s.state:<15} "
+                     f"key {fingerprint(s.key) if s.key else '-':<8}  {s.location}"
                      + (f"  [request {s.request_id} by {s.operator_id}]"
                         if s.state == WSState.WATERING else "")
                      for s in sorted(self._stations.values(), key=lambda s: s.id)]

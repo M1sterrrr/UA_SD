@@ -7,6 +7,8 @@
 # więc mieści się bez zmian w naszych ramkach i w JSON-ie.
 """Symmetric encryption of the Central <-> station channel (Fernet)."""
 
+import hashlib
+
 from cryptography.fernet import Fernet, InvalidToken
 
 
@@ -37,3 +39,10 @@ def decrypt(key: str, token: str) -> str:
         return Fernet(key.encode()).decrypt(token.encode()).decode()
     except (InvalidToken, ValueError) as e:  # ValueError: the key itself is malformed
         raise Unintelligible("message can't be decrypted with this key") from e
+
+
+# "Odcisk" klucza: pierwsze 8 znaków jego skrótu SHA-256. Pokazujemy go zamiast klucza
+# (dashboard, terminal monitora i silnika), żeby było widać, że WS2 i WS3 mają różne klucze
+# i że silnik dostał ten sam klucz, który wydał Central – ze skrótu klucza nie da się odtworzyć.
+def fingerprint(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:8]

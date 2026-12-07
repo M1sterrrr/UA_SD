@@ -39,6 +39,7 @@
           display: flex; flex-direction: column; }
   .card .id { font-size: 20px; font-weight: 700; }
   .card .loc { opacity: .9; }
+  .card .key { opacity: .8; font-size: .8em; }
   .card .state { margin-top: 6px; font-weight: 600; letter-spacing: .03em; }
   /* always reserve these two lines, so a card that starts watering doesn't grow
      and push the buttons away from under the mouse */
@@ -113,7 +114,7 @@ function makeCard(id) {
   const card = document.createElement("div");
   card.innerHTML = `
     <div class="id"></div><div class="loc"></div><div class="state"></div>
-    <div class="live"></div><div class="op"></div>
+    <div class="live"></div><div class="op"></div><div class="key"></div>
     <div class="buttons">
       <button data-cmd="start" data-ws="${esc(id)}">Start</button>
       <button data-cmd="block" data-ws="${esc(id)}">Block</button>
@@ -124,7 +125,7 @@ function makeCard(id) {
 }
 
 // odświeża jedną kartę danymi z /api/state: kolor (klasa = stan), nazwa, lokalizacja,
-// a podczas podlewania przepływ, objętość i operator
+// klucz (data wydania + odcisk), a podczas podlewania przepływ, objętość i operator
 function updateCard(s) {
   const card = cards[s.id] ??= makeCard(s.id);   // create it the first time only
   const watering = s.state === "WATERING";
@@ -136,6 +137,7 @@ function updateCard(s) {
   card.querySelector(".live").textContent =
     watering ? `${s.flow.toFixed(1)} L/min · ${s.volume.toFixed(2)} L` : "";
   card.querySelector(".op").textContent = watering ? `operator ${s.operator_id}` : "";
+  card.querySelector(".key").textContent = `key: ${s.key}`;  // date + fingerprint only
 }
 
 // jeden wiersz tabeli "Activation requests" (dane z kafka_handler.recent_requests)

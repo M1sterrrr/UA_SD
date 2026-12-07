@@ -10,6 +10,8 @@
 import os
 import sqlite3
 
+from wm_common.crypto import new_key
+
 DB_PATH = os.environ.get("WM_DB_PATH", "wm_central.db")
 
 SCHEMA = """
@@ -20,6 +22,11 @@ CREATE TABLE IF NOT EXISTS credentials (  -- Release 2: cache of tokens WM_Regis
     token_hash TEXT NOT NULL,      -- sha256 of the token (never the token itself)
     expires    REAL NOT NULL,      -- unix time when the token stops being valid
     verified   TEXT NOT NULL       -- when WM_Registry last confirmed it
+);
+CREATE TABLE IF NOT EXISTS ws_keys (      -- Release 2: each station's own symmetric key
+    ws_id   TEXT PRIMARY KEY,   -- station ID
+    key     TEXT NOT NULL,      -- Fernet key (wm_common.crypto.new_key)
+    created TEXT NOT NULL       -- when Central issued it
 );
 CREATE TABLE IF NOT EXISTS operators (
     id     TEXT PRIMARY KEY,
@@ -93,6 +100,20 @@ def get_credentials(conn: sqlite3.Connection, ws_id: str) -> sqlite3.Row | None:
 def delete_credentials(conn: sqlite3.Connection, ws_id: str) -> None:
     with conn:
         conn.execute("DELETE FROM credentials WHERE id = ?", (ws_id,))
+
+
+# Klucz symetryczny stacji: istniejący albo – gdy stacja jeszcze go nie ma – nowy, losowy
+# (crypto.new_key) i od razu zapisany. Wołana z server.handle_monitor po udanym AUTH,
+# więc ponowne połączenie (restart monitora, Central) daje TEN SAM klucz. Zwraca wiersz
+# (ws_id, key, created). Klucz znika dopiero przy unieważnieniu (revoke, M12).
+def station_key(conn: sqlite3.Connection, ws_id: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM ws_keys WHERE ws_id = ?", (ws_id,)).fetchone()
+    if row is None:
+        with conn:
+            conn.execute("INSERT INTO ws_keys (ws_id, key, created) "
+                         "VALUES (?, ?, datetime('now', 'localtime'))", (ws_id, new_key()))
+        row = conn.execute("SELECT * FROM ws_keys WHERE ws_id = ?", (ws_id,)).fetchone()
+    return row
 
 
 # Wiersz operatora albo None. kafka_handler.check_request sprawdza nią, czy prośba

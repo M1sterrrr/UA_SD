@@ -1,7 +1,7 @@
 # Serwer gniazd Central dla monitorów (WM_WS_M); każdy monitor dostaje własny wątek.
 # Przebieg połączenia: AUTH#<ws_id>#<token>#<ip> -> sprawdzenie tokenu w WM_Registry
-# (registry.verify, z kopią w bazie na wypadek awarii Registry) -> OK#<lokalizacja>#<region>,
-# potem w pętli PING (co 2 s), LEAK albo RECOVERED. Cisza dłuższa niż 6 s
+# (registry.verify, z kopią w bazie na wypadek awarii Registry) -> OK#<lokalizacja>#<region>#<klucz>
+# (od M8: klucz symetryczny tej stacji, db.ws_keys), potem w pętli PING (co 2 s), LEAK albo RECOVERED. Cisza dłuższa niż 6 s
 # = monitor zniknął -> stacja DISCONNECTED.
 # Release 2: całe połączenie idzie przez TLS (moduł ssl, certyfikat z certs/make_certs.sh),
 # więc token z AUTH i wszystko po nim jest zaszyfrowane. SSLSocket ma te same recv/sendall
@@ -14,9 +14,10 @@ import threading
 
 from confluent_kafka import Producer
 
-from wm_central import audit, registry
+from wm_central import audit, db, registry
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
+from wm_common.crypto import fingerprint
 from wm_common.messages import Message, OpCode, recv, send
 from wm_common.states import WSState
 
@@ -89,8 +90,9 @@ def handle_report(
     return Message(OpCode.OK)
 
 
-# Ciało wątku jednego monitora, od połączenia do rozłączenia: authenticate ->
-# table.connect (odrzuca drugi monitor z tym samym ID) -> OK#lokalizacja#region -> pętla
+# Ciało wątku jednego monitora, od połączenia do rozłączenia: authenticate -> klucz stacji
+# (station_key) -> table.connect (odrzuca drugi monitor z tym samym ID) ->
+# OK#lokalizacja#region#klucz -> pętla
 # recv / handle_report / send. Blok finally zawsze ustawia DISCONNECTED, gdy połączenie
 # się skończy (rozłączenie, błąd albo timeout). Audyt: AUTH_OK / AUTH_FAILED, każda
 # wiadomość inna niż PING (LEAK, RECOVERED) i DISCONNECTED – zawsze z IP monitora.
@@ -118,18 +120,27 @@ def handle_monitor(
             if station is None:
                 return
             ws_id, location, region, ip = station
+            # the station's own symmetric key: the same one on every reconnect
+            key_conn = db.connect()  # own connection: we are in a monitor's thread
+            try:
+                key = db.station_key(key_conn, ws_id)
+            finally:
+                key_conn.close()
 
-            if not table.connect(ws_id, location, region):
+            if not table.connect(ws_id, location, region, key):
                 print(f"[WM_Central] REJECTED {ws_id}: already connected")
                 audit.event(ws_id, ip, "AUTH_FAILED", "already connected")
                 send(conn, Message(OpCode.KO, ["already connected"]))
                 return
 
             try:  # from here on the station is marked connected in the table
-                # the monitor passes both on to its engine (IDENTIFY)
-                send(conn, Message(OpCode.OK, [location, region]))
-                print(f"[WM_Central] station {ws_id} ({location}, {region}) authenticated")
-                audit.event(ws_id, ip, "AUTH_OK", f"{location}, {region}")
+                # the monitor passes all three on to its engine (IDENTIFY). The key is
+                # safe here: this socket is TLS-encrypted (M7)
+                send(conn, Message(OpCode.OK, [location, region, key["key"]]))
+                print(f"[WM_Central] station {ws_id} ({location}, {region}) authenticated, "
+                      f"key {fingerprint(key['key'])} issued {key['created']}")
+                audit.event(ws_id, ip, "AUTH_OK", f"{location}, {region}, "
+                                                  f"key {fingerprint(key['key'])}")
                 conn.settimeout(MONITOR_TIMEOUT)  # silence this long = monitor is gone
                 while True:
                     msg = recv(conn)

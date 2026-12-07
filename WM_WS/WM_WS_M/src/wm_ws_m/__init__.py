@@ -6,6 +6,8 @@
 # rozmawia z Central, jeden obsługuje menu z klawiatury.
 # Release 2: zanim stacja połączy się z Central, musi być zarejestrowana w WM_Registry
 # (menu "r", HTTPS – registry.py); token trzyma plik wm_ws_m_<id>.json.
+# Od M8 Central po AUTH odsyła klucz symetryczny stacji; monitor trzyma go TYLKO w pamięci
+# i przekazuje silnikowi w IDENTIFY (silnik szyfruje nim Kafkę od M9).
 import argparse
 import os
 import socket
@@ -14,6 +16,7 @@ import threading
 import time
 
 from wm_common.cli import host_port, my_ip
+from wm_common.crypto import fingerprint
 from wm_common.messages import CENTRAL_DOWN, CENTRAL_UP, Message, OpCode, recv, send
 from wm_common.regions import REGIONS
 from wm_ws_m.registry import RegistryClient, RegistryError
@@ -53,12 +56,13 @@ class CentralLink:
         self.sock: socket.socket | None = None
         self.location = ""
         self.region = ""
+        self.key = ""  # the station's symmetric key from Central (memory only, never a file)
         self.connected = threading.Event()  # set while Central has accepted us
         self.healthy: bool | None = None    # last engine health we know (None = no engine yet)
         self.health_changed = threading.Event()  # "healthy changed, tell Central"
 
     # Łączy się z Central i wysyła AUTH#<ws_id>#<token>#<ip>, ponawiając co 3 s, aż Central
-    # odpowie OK#<lokalizacja>#<region>. Bez tokenu najpierw czeka na rejestrację (menu "r").
+    # odpowie OK#<lokalizacja>#<region>#<klucz>. Bez tokenu najpierw czeka na rejestrację (menu "r").
     # Odmowa z powodu tokenu (nieważny, wygasł, stacja niezarejestrowana) – ponawianie nic
     # nie da: zapominamy token i czekamy na nową rejestrację. Inne odmowy (np. "already
     # connected" – Central jeszcze pamięta stare połączenie; Registry nie odpowiada,
@@ -97,9 +101,10 @@ class CentralLink:
 
         sock.settimeout(AUTH_TIMEOUT)  # every later answer from Central must be quick too
         self.sock = sock
-        self.location, self.region = reply.fields
+        self.location, self.region, self.key = reply.fields
         self.connected.set()
-        print(f"[WM_WS_M] authenticated with Central: {self.location}, region {self.region}")
+        print(f"[WM_WS_M] authenticated with Central: {self.location}, region {self.region}, "
+              f"key {fingerprint(self.key)}")
         if self.healthy is not None:  # Central starts us as LEAK: send our real health
             self.health_changed.set()
 
@@ -189,15 +194,15 @@ def update_health(new: bool, central: CentralLink) -> None:
         central.report_health(False)
 
 
-# Rozmowa z podłączonym silnikiem: IDENTIFY#<ws_id>#<lokalizacja>#<region> (silnik
-# dowiaduje się, kim jest), potem co 1 s check_engine (z informacją o Central)
+# Rozmowa z podłączonym silnikiem: IDENTIFY#<ws_id>#<lokalizacja>#<region>#<klucz> (silnik
+# dowiaduje się, kim jest, i dostaje klucz stacji od Central), potem co 1 s check_engine (z informacją o Central)
 # + update_health. Gdy silnik się rozłączy albo przestanie odpowiadać, zgłasza LEAK i wraca.
 def watch_engine(conn: socket.socket, central: CentralLink) -> None:
     """Tell the engine who it is, then health-check it every second
     until its connection breaks."""
     try:
         send(conn, Message(OpCode.IDENTIFY,
-                           [central.ws_id, central.location, central.region]))
+                           [central.ws_id, central.location, central.region, central.key]))
         recv(conn)  # the engine's OK
         while True:
             update_health(check_engine(conn, central), central)
