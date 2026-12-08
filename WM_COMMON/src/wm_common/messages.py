@@ -20,6 +20,10 @@ SEPARATOR = "#"
 CENTRAL_UP = "UP"
 CENTRAL_DOWN = "DOWN"
 
+# Powód w KO od Central, gdy administrator unieważnił klucz stacji (revoke, Release 2):
+# monitor nie łączy się wtedy sam ponownie, czeka na menu "a".
+KEYS_REVOKED = "keys revoked"
+
 
 # Wszystkie operacje przesyłane gniazdami; komentarze obok mówią, kto do kogo wysyła.
 # Każda wiadomość dostaje odpowiedź OK albo KO (wzorzec zapytanie–odpowiedź).

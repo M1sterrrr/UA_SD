@@ -178,12 +178,12 @@ def running_in_db(db_conn: sqlite3.Connection, request_id: str, ws_id: str) -> b
 def handle_telemetry(msg: dict, table: StationTable, db_conn: sqlite3.Connection,
                      producer: Producer) -> None:
     ws_id, rid = msg["ws_id"], msg["request_id"]
-    if not table.set_telemetry(ws_id, rid, msg["flow"], msg["volume"]):
+    if not table.set_telemetry(ws_id, rid, msg["flow"], msg["volume"], msg["elapsed"]):
         if not running_in_db(db_conn, rid, ws_id):
             return  # a late message from an irrigation that has ended
         if table.adopt(ws_id, rid, msg["operator_id"]):
             print(f"[WM_Central] {ws_id} is still watering {rid} (authorized before a restart)")
-            table.set_telemetry(ws_id, rid, msg["flow"], msg["volume"])
+            table.set_telemetry(ws_id, rid, msg["flow"], msg["volume"], msg["elapsed"])
     print(f"[WM_Central] {ws_id} watering: {msg['flow']} L/min, "
           f"{msg['volume']} L ({msg['elapsed']} s)")
     relay_to_operator(msg, table, producer)

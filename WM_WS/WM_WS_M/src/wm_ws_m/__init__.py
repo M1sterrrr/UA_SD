@@ -9,6 +9,9 @@
 # Od M8 Central po AUTH odsyła klucz symetryczny stacji; monitor trzyma go TYLKO w pamięci
 # i przekazuje silnikowi w IDENTIFY (silnik szyfruje nim Kafkę od M9). Od M10 monitor
 # szyfruje nim też swoje wiadomości do Central (PING, LEAK, RECOVERED) i odszyfrowuje odpowiedzi.
+# M12: gdy admin Central unieważni klucze (revoke), Central odpowiada KO#keys revoked
+# i rozłącza nas; monitor NIE łączy się sam ponownie – czeka na menu "a" (nowy AUTH daje
+# nowy klucz, który od razu idzie do silnika w nowym IDENTIFY).
 import argparse
 import os
 import socket
@@ -18,7 +21,15 @@ import time
 
 from wm_common.cli import host_port, my_ip
 from wm_common.crypto import Unintelligible, fingerprint
-from wm_common.messages import CENTRAL_DOWN, CENTRAL_UP, Message, OpCode, recv, send
+from wm_common.messages import (
+    CENTRAL_DOWN,
+    CENTRAL_UP,
+    KEYS_REVOKED,
+    Message,
+    OpCode,
+    recv,
+    send,
+)
 from wm_common.regions import REGIONS
 from wm_ws_m.registry import RegistryClient, RegistryError
 
@@ -32,7 +43,7 @@ RETRY_DELAY = 3.0      # seconds between reconnection attempts
 TOKEN_REJECTED = ("station not registered", "invalid token", "token expired")
 
 MENU = ("[WM_WS_M] menu: r = register in WM_Registry, d = unregister, "
-        "s = status (Central, engine, registration)")
+        "s = status (Central, engine, registration), a = authenticate again (after revoke)")
 
 
 # Połączenie monitora z Central. Gniazda używa TYLKO jeden wątek (run), więc nie
@@ -59,6 +70,8 @@ class CentralLink:
         self.region = ""
         self.key = ""  # the station's symmetric key from Central (memory only, never a file)
         self.connected = threading.Event()  # set while Central has accepted us
+        self.may_connect = threading.Event()  # cleared after a revoke, set by the menu "a"
+        self.may_connect.set()
         self.healthy: bool | None = None    # last engine health we know (None = no engine yet)
         self.health_changed = threading.Event()  # "healthy changed, tell Central"
 
@@ -71,6 +84,7 @@ class CentralLink:
     def connect(self) -> None:
         """Keep trying until Central accepts us."""
         while True:
+            self.may_connect.wait()  # after a revoke: only when the operator chooses "a"
             token = self.registry.token
             if token is None:
                 print(f"[WM_WS_M] station {self.ws_id} is not registered: choose 'r' to "
@@ -150,8 +164,21 @@ class CentralLink:
                 print(f"[WM_WS_M] lost connection to WM_Central ({e}), reconnecting")
                 self._drop()
                 continue
-            if reply.op != OpCode.OK:
+            if reply.fields == [KEYS_REVOKED]:  # the admin revoked our key (M12)
+                print(f"[WM_WS_M] *** KEYS REVOKED by WM_Central *** station {self.ws_id} is "
+                      "OUT OF SERVICE: choose 'a' to authenticate again")
+                self.key = ""
+                self.may_connect.clear()  # connect() waits for the menu "a"
+                self._drop()
+            elif reply.op != OpCode.OK:
                 print(f"[WM_WS_M] Central did not accept {op}: {reply.fields}")
+
+    # Menu "a": po unieważnieniu kluczy pozwala wątkowi Central na nowy AUTH.
+    def authenticate_again(self) -> str:
+        if self.may_connect.is_set():
+            return "not revoked: the connection to Central is handled automatically"
+        self.may_connect.set()
+        return "authenticating with WM_Central again (new key)"
 
 
 # Pilnuje, żeby do stacji był podłączony najwyżej JEDEN silnik naraz. Wątki silników
@@ -202,16 +229,21 @@ def update_health(new: bool, central: CentralLink) -> None:
 
 
 # Rozmowa z podłączonym silnikiem: IDENTIFY#<ws_id>#<lokalizacja>#<region>#<klucz> (silnik
-# dowiaduje się, kim jest, i dostaje klucz stacji od Central), potem co 1 s check_engine (z informacją o Central)
+# dowiaduje się, kim jest, i dostaje klucz stacji od Central) – na początku i ponownie
+# za każdym razem, gdy Central da nowy klucz (po revoke i menu "a"), potem co 1 s check_engine (z informacją o Central)
 # + update_health. Gdy silnik się rozłączy albo przestanie odpowiadać, zgłasza LEAK i wraca.
 def watch_engine(conn: socket.socket, central: CentralLink) -> None:
-    """Tell the engine who it is, then health-check it every second
-    until its connection breaks."""
+    """Tell the engine who it is (again whenever the key changes), then health-check it
+    every second until its connection breaks."""
+    sent_key = ""  # the key the engine has from us
     try:
-        send(conn, Message(OpCode.IDENTIFY,
-                           [central.ws_id, central.location, central.region, central.key]))
-        recv(conn)  # the engine's OK
         while True:
+            if central.key and central.key != sent_key:  # first time, or a new key
+                send(conn, Message(OpCode.IDENTIFY,
+                                   [central.ws_id, central.location, central.region,
+                                    central.key]))
+                recv(conn)  # the engine's OK
+                sent_key = central.key
             update_health(check_engine(conn, central), central)
             time.sleep(HEALTH_INTERVAL)
     except (ConnectionError, TimeoutError, ValueError) as e:
@@ -262,6 +294,8 @@ def keyboard_loop(central: CentralLink, slot: EngineSlot, registry: RegistryClie
             choice = input().strip().lower()
             if choice == "r":
                 register(registry, location, region)
+            elif choice == "a":
+                print(f"[WM_WS_M] {central.authenticate_again()}")
             elif choice == "d":
                 print(f"[WM_WS_M] {registry.unregister()}")
             elif choice == "s":

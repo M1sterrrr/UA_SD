@@ -1,7 +1,7 @@
 <!doctype html>
 <!-- Strona dashboardu Central, serwowana przez dashboard.py pod adresem "/". -->
 <!-- Co sekundę pobiera /api/state i odświeża karty stacji oraz tabelę próśb; -->
-<!-- przyciski wysyłają komendy (start/block/activate) jako POST /api/command. -->
+<!-- przyciski wysyłają komendy (start/block/activate/revoke) jako POST /api/command. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -78,6 +78,7 @@
   <button data-cmd="start" data-ws="all">Start</button>
   <button data-cmd="block" data-ws="all">Block</button>
   <button data-cmd="activate" data-ws="all">Activate</button>
+  <button data-cmd="revoke" data-ws="all">Revoke keys</button>
   <div id="results">Commands go to one station (buttons on its card) or to all of them.</div>
 </div>
 
@@ -109,7 +110,7 @@ function esc(text) {
 // mapa: id stacji -> element karty (każda karta powstaje tylko raz)
 const cards = {};
 
-// tworzy kartę stacji z trzema przyciskami; data-cmd i data-ws mówią, jaką komendę
+// tworzy kartę stacji z czterema przyciskami; data-cmd i data-ws mówią, jaką komendę
 // wysłać. Wołana z updateCard, gdy stacja pojawia się pierwszy raz
 function makeCard(id) {
   const card = document.createElement("div");
@@ -121,6 +122,7 @@ function makeCard(id) {
       <button data-cmd="start" data-ws="${esc(id)}">Start</button>
       <button data-cmd="block" data-ws="${esc(id)}">Block</button>
       <button data-cmd="activate" data-ws="${esc(id)}">Activate</button>
+      <button data-cmd="revoke" data-ws="${esc(id)}">Revoke</button>
     </div>`;
   document.getElementById("stations").append(card);
   return card;

@@ -13,7 +13,8 @@ from wm_common.states import WSState
 
 # Dane jednej stacji: stałe (id, lokalizacja, region) i zmienne (stan, bieżąca prośba, przepływ,
 # objętość, flaga blokady, klucz symetryczny). blocked to rozkaz Central, niezależny od zdrowia stacji:
-# zablokowana stacja po naprawie pokazuje OUT_OF_SERVICE, a nie AVAILABLE.
+# zablokowana stacja po naprawie pokazuje OUT_OF_SERVICE, a nie AVAILABLE. Tak samo revoked
+# (Release 2): stacja z unieważnionym kluczem, dopóki jej monitor nie uwierzytelni się na nowo.
 @dataclass
 class Station:
     id: str
@@ -27,14 +28,25 @@ class Station:
     blocked: bool = False           # Central's order "out of service" (not a health state)
     key: str | None = None          # Release 2: its symmetric key (db.ws_keys), after AUTH
     key_created: str | None = None  # when Central issued that key
+    revoked: bool = False           # the admin revoked its key: OUT_OF_SERVICE until a new AUTH
+    elapsed: int = 0                # s of the current irrigation, latest telemetry
     # "Unintelligible messages" per channel ("Kafka", "socket"): each one is set and
     # cleared by its own channel, so a good socket can't hide a bad Kafka key
     errors: dict[str, str] = field(default_factory=dict)
 
 
+# Stan zdrowej, wolnej stacji: OUT_OF_SERVICE, gdy Central ją wyłączył (blokada albo
+# unieważniony klucz), inaczej AVAILABLE. Wołana pod blokadą tabeli.
+def healthy_state(station: Station) -> WSState:
+    return WSState.OUT_OF_SERVICE if station.blocked or station.revoked else WSState.AVAILABLE
+
+
 # Bezpieczna wątkowo tabela stacji. Metody zwracają powód odmowy (str) albo None/True.
 # print_table() jest wołane PO wyjściu z bloku `with self._lock`, bo samo bierze blokadę,
 # a threading.Lock nie jest wielowejściowy (drugie acquire w tym samym wątku = zakleszczenie).
+#
+# Reguła stanu zdrowej stacji: AVAILABLE, chyba że jest zablokowana (blocked) albo ma
+# unieważniony klucz (revoked) – wtedy OUT_OF_SERVICE (funkcja healthy_state).
 class StationTable:
     """Thread-safe table of stations. Every access goes through the lock."""
 
@@ -52,6 +64,8 @@ class StationTable:
     # Wołana przez server.handle_monitor po udanym AUTH. Stacja startuje jako LEAK
     # (silnik jeszcze nie potwierdził zdrowia); monitor potem wyśle RECOVERED -> AVAILABLE.
     # False, gdy stacja ma już połączony monitor. Blokada (blocked) przetrwa ponowne połączenie.
+    # Stacja z unieważnionym kluczem (revoked, OUT_OF_SERVICE bez monitora) może się połączyć:
+    # nowy AUTH = nowy klucz, więc revoked znika.
     # `key` = wiersz db.ws_keys tej stacji (klucz + data wydania).
     def connect(self, ws_id: str, location: str, region: str, key: sqlite3.Row) -> bool:
         """Mark a station as connected. False if it is already connected.
@@ -59,7 +73,8 @@ class StationTable:
         RECOVERED once the engine's first health check is OK."""
         with self._lock:
             current = self._stations.get(ws_id)
-            if current is not None and current.state != WSState.DISCONNECTED:
+            if (current is not None and current.state != WSState.DISCONNECTED
+                    and not current.revoked):
                 return False
             blocked = current.blocked if current else False  # a block survives reconnects
             self._stations[ws_id] = Station(ws_id, location, region, WSState.LEAK,
@@ -89,19 +104,21 @@ class StationTable:
             station.request_id = request_id
             station.operator_id = operator_id
             station.flow = station.volume = 0.0
+            station.elapsed = 0
         self.print_table()
         return None
 
     # Zapisuje najnowszy przepływ i objętość (TELEMETRY od silnika, przez
     # kafka_handler.handle_telemetry). Ignoruje spóźnione wiadomości z innej prośby.
-    def set_telemetry(self, ws_id: str, request_id: str, flow: float, volume: float) -> bool:
+    def set_telemetry(self, ws_id: str, request_id: str, flow: float, volume: float,
+                      elapsed: int) -> bool:
         """Store the latest readings. False if the station isn't watering that request
         (e.g. a late message from an irrigation that already ended)."""
         with self._lock:
             station = self._stations.get(ws_id)
             if station is None or station.request_id != request_id:
                 return False
-            station.flow, station.volume = flow, volume
+            station.flow, station.volume, station.elapsed = flow, volume, elapsed
             return True
 
     # Podlewanie, którego tabela nie zna, a które trwa według bazy, wraca do stacji:
@@ -149,24 +166,26 @@ class StationTable:
             if station is None or station.request_id != request_id:
                 return False
             if station.state == WSState.WATERING:  # a LEAK meanwhile stays a LEAK
-                station.state = WSState.LEAK if leaked else WSState.AVAILABLE
+                station.state = WSState.LEAK if leaked else healthy_state(station)
             station.request_id = station.operator_id = None
             station.flow = 0.0
         self.print_table()
         return True
 
     # Ustawia stan wprost: LEAK/RECOVERED od monitora (server.handle_report) oraz
-    # DISCONNECTED po zerwaniu połączenia (server.handle_monitor). Zwraca poprzedni stan,
+    # DISCONNECTED po zerwaniu połączenia (server.handle_monitor). Stacja z unieważnionym
+    # kluczem po rozłączeniu zostaje OUT_OF_SERVICE (to Central ją wyłączył). Zwraca poprzedni stan,
     # żeby handle_report wiedział, czy awaria wydarzyła się w trakcie podlewania.
     def set_state(self, ws_id: str, state: WSState) -> WSState:
         """Change a station's state. Returns the state it had before.
         A blocked station that becomes healthy shows OUT_OF_SERVICE, not AVAILABLE."""
         with self._lock:
             station = self._stations[ws_id]
-            if state == WSState.AVAILABLE and station.blocked:
-                state = WSState.OUT_OF_SERVICE
-            elif state == WSState.AVAILABLE and station.request_id is not None:
+            if state == WSState.AVAILABLE and station.request_id is not None:
                 state = WSState.WATERING  # healthy again with an adopted irrigation
+            elif state == WSState.AVAILABLE or (state == WSState.DISCONNECTED
+                                                and station.revoked):
+                state = healthy_state(station)  # OUT_OF_SERVICE if blocked / revoked
             previous, station.state = station.state, state
         self.print_table()
         return previous
@@ -195,11 +214,34 @@ class StationTable:
                 return "unknown station"
             if station.state == WSState.DISCONNECTED:
                 return "not connected"
+            if station.revoked:  # only a new AUTH (with a new key) brings it back
+                return "keys revoked: the monitor must authenticate again (menu 'a')"
             station.blocked = False
             if station.state == WSState.OUT_OF_SERVICE:
                 station.state = WSState.AVAILABLE
         self.print_table()
         return None
+
+    # Unieważnienie klucza (admin.revoke): stacja zapomina klucz, dostaje flagę revoked
+    # i – jeśli była wolna albo podlewała – przechodzi w OUT_OF_SERVICE. Trwające podlewanie
+    # odpina (silnik bez klucza nie wyśle już FINISHED, więc kończy je admin.revoke) i zwraca
+    # jego (request_id, operator_id, objętość, sekundy) albo None.
+    def revoke(self, ws_id: str) -> tuple[str, str, float, int] | None:
+        with self._lock:
+            station = self._stations[ws_id]
+            station.revoked = True
+            station.key = station.key_created = None
+            station.errors.clear()  # no key, nothing to (mis)understand any more
+            interrupted = None
+            if station.request_id is not None and station.operator_id is not None:
+                interrupted = (station.request_id, station.operator_id, station.volume,
+                               station.elapsed)
+                station.request_id = station.operator_id = None
+                station.flow = 0.0
+            if station.state in (WSState.AVAILABLE, WSState.WATERING):
+                station.state = WSState.OUT_OF_SERVICE
+        self.print_table()
+        return interrupted
 
     # Region stacji albo None, gdy jej nie znamy. Używa go admin.start (prośba Central
     # niesie region stacji, której dotyczy).
@@ -253,7 +295,7 @@ class StationTable:
                      "operator_id": s.operator_id, "request_id": s.request_id,
                      "flow": s.flow, "volume": s.volume,
                      "key": (f"issued {s.key_created} ({fingerprint(s.key)})" if s.key
-                             else "none"),
+                             else "REVOKED" if s.revoked else "none"),
                      "error": "; ".join(s.errors.values()) or None}
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]
 
@@ -261,7 +303,8 @@ class StationTable:
     def print_table(self) -> None:
         with self._lock:
             lines = [f"[WM_Central]   {s.id:<5} {s.region:<7} {s.state:<15} "
-                     f"key {fingerprint(s.key) if s.key else '-':<8}  {s.location}"
+                     f"key {fingerprint(s.key) if s.key else 'REVOKED' if s.revoked else '-':<8}  "
+                     f"{s.location}"
                      + (f"  [request {s.request_id} by {s.operator_id}]"
                         if s.state == WSState.WATERING else "")
                      + "".join(f"  !! {e}" for e in s.errors.values())

@@ -80,6 +80,9 @@ def request_watering(producer: Producer, me: EngineState, words: list[str]) -> N
     if me.ws_id is None or me.region is None:
         print("[WM_WS_E] not identified by the monitor yet, try again in a moment")
         return
+    if me.key is None:  # revoked by Central: nothing we send could be read
+        print("[WM_WS_E] no key (revoked by Central): the monitor must authenticate again (a)")
+        return
     request_id = km.new_request_id()
     km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.IRRIGATION_REQUEST,
                secret=me.secret(), request_id=request_id, operator_id=operator_id,
@@ -197,7 +200,7 @@ def water(producer: Producer, msg: dict, me: EngineState,
     # never water with a fault or while Central has us out of service
     while elapsed < duration and not me.fault.is_set() and not me.out_of_service.is_set():
         # wait() sleeps 1 s like time.sleep(1), but returns True at once if it is set
-        if me.stop_watering.wait(1):
+        if me.stop_watering.wait(1) or me.secret() is None:  # stopped, or keys revoked
             break
         elapsed += 1
         flow = round(random.uniform(18, 22), 1)  # L/min, a slightly noisy sensor
@@ -208,6 +211,12 @@ def water(producer: Producer, msg: dict, me: EngineState,
         print(f"[WM_WS_E] {flow} L/min, {volume:.2f} L ({elapsed}/{duration} s)")
         save_watering(saved | {"elapsed": elapsed, "volume": round(volume, 2)})
 
+    if me.secret() is None:  # REVOKED: Central has already ended this irrigation itself
+        forget_watering(ws_id)
+        me.watering.clear()
+        print(f"[WM_WS_E] VALVE CLOSED (keys revoked): {volume:.2f} L in {elapsed} s, "
+              "no FINISHED (no key; Central closed the irrigation itself)")
+        return
     if me.fault.is_set():
         reason = km.EndReason.LEAK
     elif me.out_of_service.is_set():
@@ -250,6 +259,7 @@ def resume_watering(producer: Producer, me: EngineState) -> None:
 
 # Reakcja na jedną wiadomość Kafki dla naszej stacji: START -> nowy wątek water(),
 # STOP -> stop_watering, BLOCK -> out_of_service + stop, ACTIVATE -> koniec blokady,
+# REVOKED -> zapominamy klucz i zamykamy zawór (nowy klucz przyjdzie w IDENTIFY od monitora),
 # REQUEST_STATUS -> wypisuje werdykt Central dla prośby z naszego menu "w".
 def handle_command(msg: dict, producer: Producer, me: EngineState) -> None:
     if msg["type"] == km.MsgType.START:
@@ -265,6 +275,11 @@ def handle_command(msg: dict, producer: Producer, me: EngineState) -> None:
     elif msg["type"] == km.MsgType.ACTIVATE:
         me.out_of_service.clear()
         print("[WM_WS_E] activated by Central: back in service")
+    elif msg["type"] == km.MsgType.REVOKED:  # Release 2: the admin revoked our key
+        me.stop_watering.set()  # close the valve: we can't report anything without a key
+        me.key = me.wrong_key = None
+        print("[WM_WS_E] *** KEYS REVOKED by Central *** OUT OF SERVICE until the monitor "
+              "authenticates again (menu 'a' there)")
     elif msg["type"] == km.MsgType.REQUEST_STATUS:  # Central's answer to our menu "w"
         reason = f" ({msg['reason']})" if msg["reason"] else ""
         print(f"[WM_WS_E] request {msg['request_id']} by {msg['operator_id']}: "

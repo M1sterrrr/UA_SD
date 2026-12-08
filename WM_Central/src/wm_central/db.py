@@ -116,6 +116,12 @@ def station_key(conn: sqlite3.Connection, ws_id: str) -> sqlite3.Row:
     return row
 
 
+# Unieważnienie klucza (admin.revoke): następny AUTH stacji dostanie NOWY klucz.
+def delete_key(conn: sqlite3.Connection, ws_id: str) -> None:
+    with conn:
+        conn.execute("DELETE FROM ws_keys WHERE ws_id = ?", (ws_id,))
+
+
 # Klucze wszystkich stacji: {ws_id: wiersz}. run() wkłada je do StationTable na starcie,
 # żeby Central po restarcie od razu umiał odszyfrować zaległe wiadomości stacji
 # (np. FINISHED wysłany, gdy Central nie działał), zanim ich monitory się połączą.

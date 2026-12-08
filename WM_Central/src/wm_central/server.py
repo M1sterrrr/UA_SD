@@ -22,7 +22,7 @@ from wm_central.kafka_handler import intelligible, unintelligible
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
 from wm_common.crypto import Unintelligible, fingerprint
-from wm_common.messages import Message, OpCode, recv, send
+from wm_common.messages import KEYS_REVOKED, Message, OpCode, recv, send
 from wm_common.states import WSState
 
 AUTH_TIMEOUT = 10.0  # a monitor must authenticate within this many seconds
@@ -98,7 +98,9 @@ def handle_report(
 # (station_key) -> table.connect (odrzuca drugi monitor z tym samym ID) ->
 # OK#lokalizacja#region#klucz -> pętla
 # recv / handle_report / send, od tej chwili szyfrowane kluczem stacji. Wiadomości, której nie
-# da się odszyfrować, nie wykonujemy: błąd stacji (kanał "socket") + KO, połączenie trwa. Blok finally zawsze ustawia DISCONNECTED, gdy połączenie
+# da się odszyfrować, nie wykonujemy: błąd stacji (kanał "socket") + KO, połączenie trwa.
+# Gdy admin unieważni klucz (revoke, M12), tabela nie ma już klucza tej stacji: na następną
+# wiadomość monitora (najpóźniej PING po 2 s) odpowiadamy KO#keys revoked i rozłączamy go. Blok finally zawsze ustawia DISCONNECTED, gdy połączenie
 # się skończy (rozłączenie, błąd albo timeout). Audyt: AUTH_OK / AUTH_FAILED, każda
 # wiadomość inna niż PING (LEAK, RECOVERED) i DISCONNECTED – zawsze z IP monitora.
 def handle_monitor(
@@ -156,6 +158,10 @@ def handle_monitor(
                         send(conn, Message(OpCode.KO, ["unintelligible message"]), secret)
                         continue
                     intelligible(ws_id, table, "socket", ip)
+                    if table.key_of(ws_id) != secret:  # the admin revoked this key
+                        print(f"[WM_Central] {ws_id}: keys revoked, monitor disconnected")
+                        send(conn, Message(OpCode.KO, [KEYS_REVOKED]), secret)
+                        return
                     reply = handle_report(msg, ws_id, table, producer)
                     if msg.op != OpCode.PING:  # heartbeats would flood the logs
                         print(f"[WM_Central] {ws_id}: {msg.to_text()}")
