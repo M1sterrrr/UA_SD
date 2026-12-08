@@ -3,7 +3,8 @@
 # REQUEST_STATUS tam, skąd przyszły (FO -> wm.fo.notifications, silnik -> wm.ws.commands),
 # wysyła START do silnika w wm.ws.commands, a TELEMETRY i FINISHED przekazuje operatorowi
 # (FO nie czyta tematów stacji). Drugi wątek, broadcast_stations(), co 2 s rozsyła listę
-# stacji. Każda wiadomość idzie do partycji swojego regionu. Grupa konsumenta jest trwała:
+# stacji. Każda wiadomość idzie do partycji swojego regionu. Release 2: consume() czyta też
+# wm.central.weather (alerty pogodowe od WM_W przez API_Central). Grupa konsumenta jest trwała:
 # po restarcie Central najpierw czyta to, co przegapił (np. FINISHED wysłany w czasie awarii).
 # Release 2: wm.ws.* jest zaszyfrowane kluczem stacji (table.key_of): komendy szyfrujemy,
 # zdarzenia odszyfrowujemy; wiadomość, której nie da się odszyfrować -> błąd stacji
@@ -246,6 +247,34 @@ def intelligible(ws_id: str, table: StationTable, channel: str,
         audit.event(ws_id, ip, "INTELLIGIBLE", f"{channel} messages readable again")
 
 
+# WEATHER od WM_W (przez API_Central, temat wm.central.weather; Release 2). Zmienia
+# pogodę stacji w tabeli (table.set_weather). Tylko przy ZMIANIE alertu (WM_W raportuje
+# co 4 s): audyt WEATHER_ALERT / WEATHER_OK i komenda dla silnika (wypisze ją; podlewania
+# nie przerywa). Nowy błąd WM_W ("Unable to access the weather...") -> audyt WEATHER_ERROR.
+def handle_weather(msg: dict, table: StationTable, producer: Producer) -> None:
+    ws_id, alert, error = msg["ws_id"], bool(msg["alert"]), msg.get("error")
+    weather = (f"{msg['city']}: {msg.get('temp')} °C, {msg.get('description')}"
+               if msg.get("city") else None)
+    changed = table.set_weather(ws_id, alert, weather, error)
+    if changed is None:
+        print(f"[WM_Central] weather for unknown station {ws_id} ignored")
+        return
+    alert_changed, error_changed = changed
+    ip = msg.get("ip", audit.UNKNOWN_IP)  # WM_W's address, as API_Central saw it
+    if alert_changed:
+        region = table.region_of(ws_id)
+        assert region is not None  # set_weather() found the station
+        if alert:
+            told = admin.tell_engine(table, producer, ws_id, region,
+                                     km.MsgType.WEATHER_ALERT, weather=weather)
+            audit.event("WM_W", ip, "WEATHER_ALERT", f"{ws_id}: {weather}{told}")
+        else:
+            told = admin.tell_engine(table, producer, ws_id, region, km.MsgType.WEATHER_OK)
+            audit.event("WM_W", ip, "WEATHER_OK", f"{ws_id}: {weather or 'alert over'}{told}")
+    if error_changed and error:
+        audit.event("WM_W", ip, "WEATHER_ERROR", f"{ws_id}: {error}")
+
+
 BROADCAST_INTERVAL = 2.0  # seconds between station lists sent to the operators
 
 
@@ -329,15 +358,15 @@ def connect_consumer(broker: tuple[str, int]) -> Consumer:
     Central would keep running deaf to every request."""
     while True:
         try:
-            return km.make_consumer(broker, "central", [km.FO_REQUESTS, km.WS_EVENTS],
-                                    durable=True)
+            return km.make_consumer(broker, "central", [km.FO_REQUESTS, km.WS_EVENTS,
+                                                        km.CENTRAL_WEATHER], durable=True)
         except (ConnectionError, KafkaException) as e:
             print(f"[WM_Central] Kafka not reachable ({e}), retrying in {RETRY_DELAY:.0f} s")
             time.sleep(RETRY_DELAY)
 
 
 # Wątek: w nieskończonej pętli km.poll_with_topic() i rozdział wiadomości po typie na
-# handle_request / handle_telemetry / handle_finished. Ma własne połączenie z bazą.
+# handle_request / handle_telemetry / handle_finished / handle_weather (Release 2). Ma własne połączenie z bazą.
 # Brak pola (KeyError) albo zły region (ValueError) nie zabija pętli – wiadomość
 # jest pomijana. Wiadomości wm.ws.events odszyfrowuje klucz stacji z tabeli (table.key_of,
 # klucz Kafki = ws_id); nieodszyfrowana -> unintelligible(), odszyfrowana -> intelligible().
@@ -345,7 +374,8 @@ def consume(broker: tuple[str, int], table: StationTable, producer: Producer) ->
     """Runs in its own thread: read requests and station events forever."""
     db_conn = db.connect()  # this thread's own DB connection
     consumer = connect_consumer(broker)
-    print(f"[WM_Central] listening on Kafka topics {km.FO_REQUESTS}, {km.WS_EVENTS}")
+    print(f"[WM_Central] listening on Kafka topics {km.FO_REQUESTS}, {km.WS_EVENTS}, "
+          f"{km.CENTRAL_WEATHER}")
     try:
         while True:
             try:
@@ -368,6 +398,8 @@ def consume(broker: tuple[str, int], table: StationTable, producer: Producer) ->
                     handle_finished(msg, table, db_conn, producer)
                 elif msg["type"] == km.MsgType.RESUMED:
                     handle_resumed(msg, table, db_conn, producer)
+                elif msg["type"] == km.MsgType.WEATHER:
+                    handle_weather(msg, table, producer)
                 # KEY_CHECK: nothing to do - intelligible() above already cleared the error
             except (KeyError, ValueError) as e:  # a missing field, or an unknown region
                 print(f"[WM_Central] ignoring incomplete message ({e!r})")

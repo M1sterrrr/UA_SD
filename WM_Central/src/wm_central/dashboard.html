@@ -41,6 +41,7 @@
   .card .loc { opacity: .9; }
   .card .key { opacity: .8; font-size: .8em; }
   .card .error { font-weight: bold; color: #ffe066; }
+  .card .weather { font-size: .8em; }
   .card .state { margin-top: 6px; font-weight: 600; letter-spacing: .03em; }
   /* always reserve these two lines, so a card that starts watering doesn't grow
      and push the buttons away from under the mouse */
@@ -117,7 +118,7 @@ function makeCard(id) {
   card.innerHTML = `
     <div class="id"></div><div class="loc"></div><div class="state"></div>
     <div class="live"></div><div class="op"></div><div class="key"></div>
-    <div class="error"></div>
+    <div class="error"></div><div class="weather"></div>
     <div class="buttons">
       <button data-cmd="start" data-ws="${esc(id)}">Start</button>
       <button data-cmd="block" data-ws="${esc(id)}">Block</button>
@@ -143,6 +144,10 @@ function updateCard(s) {
   card.querySelector(".op").textContent = watering ? `operator ${s.operator_id}` : "";
   card.querySelector(".key").textContent = `key: ${s.key}`;  // date + fingerprint only
   card.querySelector(".error").textContent = s.error ?? "";    // e.g. Unintelligible messages
+  // Release 2: weather from WM_W (alert = the reason for OUT_OF_SERVICE), or WM_W's error
+  card.querySelector(".weather").textContent =
+    (s.weather_alert ? "WEATHER ALERT: " : "") + (s.weather ?? "") +
+    (s.weather_error ? ` (${s.weather_error})` : "");
 }
 
 // jeden wiersz tabeli "Activation requests" (dane z kafka_handler.recent_requests)

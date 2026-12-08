@@ -15,6 +15,7 @@ from wm_common.states import WSState
 # objętość, flaga blokady, klucz symetryczny). blocked to rozkaz Central, niezależny od zdrowia stacji:
 # zablokowana stacja po naprawie pokazuje OUT_OF_SERVICE, a nie AVAILABLE. Tak samo revoked
 # (Release 2): stacja z unieważnionym kluczem, dopóki jej monitor nie uwierzytelni się na nowo.
+# I weather_alert (M15): WM_W zgłosił mróz/deszcz – OUT_OF_SERVICE, dopóki alert trwa.
 @dataclass
 class Station:
     id: str
@@ -33,20 +34,26 @@ class Station:
     # "Unintelligible messages" per channel ("Kafka", "socket"): each one is set and
     # cleared by its own channel, so a good socket can't hide a bad Kafka key
     errors: dict[str, str] = field(default_factory=dict)
+    weather_alert: bool = False     # WM_W: frost or rain, no irrigation until it's over
+    weather: str | None = None      # e.g. "Oslo: -3.5 °C, snow" (latest report from WM_W)
+    weather_error: str | None = None  # WM_W couldn't get the weather (OpenWeather down)
 
 
-# Stan zdrowej, wolnej stacji: OUT_OF_SERVICE, gdy Central ją wyłączył (blokada albo
-# unieważniony klucz), inaczej AVAILABLE. Wołana pod blokadą tabeli.
+# Stan zdrowej, wolnej stacji: OUT_OF_SERVICE, gdy Central ją wyłączył (blokada,
+# unieważniony klucz albo alert pogodowy), inaczej AVAILABLE. Wołana pod blokadą tabeli.
 def healthy_state(station: Station) -> WSState:
-    return WSState.OUT_OF_SERVICE if station.blocked or station.revoked else WSState.AVAILABLE
+    if station.blocked or station.revoked or station.weather_alert:
+        return WSState.OUT_OF_SERVICE
+    return WSState.AVAILABLE
 
 
 # Bezpieczna wątkowo tabela stacji. Metody zwracają powód odmowy (str) albo None/True.
 # print_table() jest wołane PO wyjściu z bloku `with self._lock`, bo samo bierze blokadę,
 # a threading.Lock nie jest wielowejściowy (drugie acquire w tym samym wątku = zakleszczenie).
 #
-# Reguła stanu zdrowej stacji: AVAILABLE, chyba że jest zablokowana (blocked) albo ma
-# unieważniony klucz (revoked) – wtedy OUT_OF_SERVICE (funkcja healthy_state).
+# Reguła stanu zdrowej stacji: AVAILABLE, chyba że jest zablokowana (blocked), ma
+# unieważniony klucz (revoked) albo alert pogodowy (weather_alert) – wtedy OUT_OF_SERVICE
+# (funkcja healthy_state).
 class StationTable:
     """Thread-safe table of stations. Every access goes through the lock."""
 
@@ -76,10 +83,15 @@ class StationTable:
             if (current is not None and current.state != WSState.DISCONNECTED
                     and not current.revoked):
                 return False
-            blocked = current.blocked if current else False  # a block survives reconnects
-            self._stations[ws_id] = Station(ws_id, location, region, WSState.LEAK,
-                                            blocked=blocked, key=key["key"],
-                                            key_created=key["created"])
+            # a block and the weather survive reconnects
+            station = Station(ws_id, location, region, WSState.LEAK, key=key["key"],
+                              key_created=key["created"])
+            if current is not None:
+                station.blocked = current.blocked
+                station.weather_alert = current.weather_alert
+                station.weather = current.weather
+                station.weather_error = current.weather_error
+            self._stations[ws_id] = station
         self.print_table()
         return True
 
@@ -97,6 +109,8 @@ class StationTable:
             if station.region != region:
                 return f"station is in region {station.region}, not {region}"
             if station.state != WSState.AVAILABLE:
+                if station.weather_alert and station.state == WSState.OUT_OF_SERVICE:
+                    return f"weather alert ({station.weather})"
                 return f"station is {station.state}"
             if station.errors:  # it could not read our START (or we its telemetry)
                 return "Unintelligible messages with the station (key mismatch)"
@@ -205,7 +219,8 @@ class StationTable:
         self.print_table()
         return None
 
-    # Cofnięcie blokady z admin.activate: OUT_OF_SERVICE -> AVAILABLE.
+    # Cofnięcie blokady z admin.activate: OUT_OF_SERVICE -> AVAILABLE (albo dalej
+    # OUT_OF_SERVICE, gdy trwa alert pogodowy – healthy_state).
     def activate(self, ws_id: str) -> str | None:
         """Undo a block. Returns why it can't be done, or None."""
         with self._lock:
@@ -218,7 +233,7 @@ class StationTable:
                 return "keys revoked: the monitor must authenticate again (menu 'a')"
             station.blocked = False
             if station.state == WSState.OUT_OF_SERVICE:
-                station.state = WSState.AVAILABLE
+                station.state = healthy_state(station)
         self.print_table()
         return None
 
@@ -242,6 +257,30 @@ class StationTable:
                 station.state = WSState.OUT_OF_SERVICE
         self.print_table()
         return interrupted
+
+    # Pogoda stacji od WM_W (kafka_handler.handle_weather, Release 2). Alert: wolna stacja
+    # (AVAILABLE) od razu OUT_OF_SERVICE; podlewająca kończy normalnie, a finish() da
+    # OUT_OF_SERVICE (healthy_state). Koniec alertu: OUT_OF_SERVICE -> healthy_state, czyli
+    # AVAILABLE, chyba że stacja jest też zablokowana / bez klucza. Awaria (LEAK) i
+    # DISCONNECTED zostają – pogoda nie naprawia stacji. Zwraca (czy zmienił się alert,
+    # czy zmienił się błąd WM_W) albo None dla nieznanej stacji.
+    def set_weather(self, ws_id: str, alert: bool, weather: str | None,
+                    error: str | None) -> tuple[bool, bool] | None:
+        with self._lock:
+            station = self._stations.get(ws_id)
+            if station is None:
+                return None
+            alert_changed = station.weather_alert != alert
+            error_changed = station.weather_error != error
+            station.weather_alert, station.weather_error = alert, error
+            if weather is not None or not alert:  # an error report keeps the last weather
+                station.weather = weather
+            if alert_changed and station.state in (WSState.AVAILABLE,
+                                                   WSState.OUT_OF_SERVICE):
+                station.state = healthy_state(station)
+        if alert_changed or error_changed:
+            self.print_table()
+        return alert_changed, error_changed
 
     # Region stacji albo None, gdy jej nie znamy. Używa go admin.start (prośba Central
     # niesie region stacji, której dotyczy).
@@ -297,7 +336,9 @@ class StationTable:
                      "flow": s.flow, "volume": s.volume, "elapsed": s.elapsed,
                      "key": (f"issued {s.key_created} ({fingerprint(s.key)})" if s.key
                              else "REVOKED" if s.revoked else "none"),
-                     "error": "; ".join(s.errors.values()) or None}
+                     "error": "; ".join(s.errors.values()) or None,
+                     "weather_alert": s.weather_alert, "weather": s.weather,
+                     "weather_error": s.weather_error}
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]
 
     # Wypisuje tabelę stacji w terminalu Central – wołana po każdej zmianie stanu.
@@ -309,5 +350,6 @@ class StationTable:
                      + (f"  [request {s.request_id} by {s.operator_id}]"
                         if s.state == WSState.WATERING else "")
                      + "".join(f"  !! {e}" for e in s.errors.values())
+                     + (f"  WEATHER ALERT ({s.weather})" if s.weather_alert else "")
                      for s in sorted(self._stations.values(), key=lambda s: s.id)]
         print("\n".join(["[WM_Central] stations:", *lines]))

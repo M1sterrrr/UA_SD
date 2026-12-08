@@ -34,15 +34,17 @@ def start(table: StationTable, producer: Producer, ws_id: str, duration: int) ->
     return f"{ws_id}: irrigation request {request_id} sent"
 
 
-# Wysyła komendę (BLOCK / ACTIVATE) do silnika, zaszyfrowaną kluczem stacji. Stacja
+# Wysyła komendę (BLOCK / ACTIVATE / WEATHER_ALERT / WEATHER_OK + dodatkowe pola
+# `fields`) do silnika, zaszyfrowaną kluczem stacji. Stacja
 # z unieważnionym kluczem (revoke) nie ma klucza, więc i tak by jej nie odczytała: wtedy
 # zmienia się tylko tabela Central (to ona decyduje o OUT_OF_SERVICE) i mówimy o tym w wyniku.
 def tell_engine(table: StationTable, producer: Producer, ws_id: str, region: str,
-                msg_type: km.MsgType) -> str:
+                msg_type: km.MsgType, **fields) -> str:
     key = table.key_of(ws_id)
     if key is None:
         return " (engine not told: its keys are revoked)"
-    km.publish(producer, km.WS_COMMANDS, region, ws_id, msg_type, secret=key, ws_id=ws_id)
+    km.publish(producer, km.WS_COMMANDS, region, ws_id, msg_type, secret=key, ws_id=ws_id,
+               **fields)
     return ""
 
 

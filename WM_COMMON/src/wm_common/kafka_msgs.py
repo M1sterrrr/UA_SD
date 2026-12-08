@@ -13,12 +13,13 @@ wm.fo.notifications  operator_id  WM_Central         WM_FO       REQUEST_STATUS,
                                                                  INTERRUPTED, TELEMETRY,
                                                                  FINISHED, RESUMED (relayed)
 wm.ws.commands       ws_id        WM_Central         WM_WS_E     START, STOP, BLOCK, ACTIVATE,
-                                                                 REQUEST_STATUS, REVOKED
+                                                                 REQUEST_STATUS, REVOKED,
+                                                                 WEATHER_ALERT, WEATHER_OK
 wm.ws.events         ws_id        WM_WS_E            WM_Central  TELEMETRY, FINISHED, RESUMED,
                                                                  IRRIGATION_REQUEST (menu "w"),
                                                                  KEY_CHECK (menu "k")
 wm.central.state     "central"    WM_Central         API_Central STATE (every 1 s)
-wm.central.weather   ws_id        API_Central        WM_Central  WEATHER (from M15)
+wm.central.weather   ws_id        API_Central        WM_Central  WEATHER
 (*) the admin's "start" command
 
 Every topic has one partition per region (partition i = REGIONS[i]); a message goes to
@@ -101,6 +102,10 @@ class MsgType(StrEnum):
     ACTIVATE = "ACTIVATE"  # ws_id
     # Release 2: the admin revoked the station's key; the last message with the old key
     REVOKED = "REVOKED"  # ws_id
+    # Release 2: WM_W reported bad weather for the station / the alert is over. The engine
+    # only prints it: Central won't authorize new irrigations, a running one ends normally
+    WEATHER_ALERT = "WEATHER_ALERT"  # ws_id, weather
+    WEATHER_OK = "WEATHER_OK"  # ws_id
     # wm.ws.events (Central relays them to wm.fo.notifications)
     TELEMETRY = "TELEMETRY"  # ws_id, request_id, operator_id, flow, volume, elapsed
     FINISHED = "FINISHED"  # ws_id, request_id, operator_id, volume, duration, reason
@@ -117,8 +122,8 @@ class MsgType(StrEnum):
     STATIONS = "STATIONS"  # stations: [{id, location, region, state}, ...]
     # wm.central.state: everything API_Central serves (Central's view of the whole system)
     STATE = "STATE"  # time, stations, irrigations, operators, requests, events
-    # wm.central.weather: a weather alert from WM_W through API_Central (used from M15)
-    WEATHER = "WEATHER"  # ws_id, alert, city, temp, description
+    # wm.central.weather: weather of a station from WM_W, through API_Central
+    WEATHER = "WEATHER"  # ws_id, alert, city, temp, description, error, time, ip
 
 
 # Etapy odpowiedzi Central na prośbę: RECEIVED -> AUTHORIZED albo DENIED.

@@ -162,8 +162,9 @@ def make_handler(producer: Producer, api_key: str) -> type[BaseHTTPRequestHandle
             report["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
             with _lock:
                 _weather[ws_id] = report
+            # + the sender's IP (WM_W) for Central's audit log
             km.publish(producer, km.CENTRAL_WEATHER, km.CENTRAL_REGION, ws_id,
-                       km.MsgType.WEATHER, ws_id=ws_id, **report)
+                       km.MsgType.WEATHER, ws_id=ws_id, ip=self.client_address[0], **report)
             print(f"[API_Central] weather {ws_id} from {self.client_address[0]}: "
                   f"{'ALERT' if report['alert'] else 'ok'} {report['city'] or ''}")
             self.reply(200, {"ws_id": ws_id, **report})

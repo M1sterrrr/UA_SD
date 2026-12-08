@@ -260,6 +260,8 @@ def resume_watering(producer: Producer, me: EngineState) -> None:
 # Reakcja na jedną wiadomość Kafki dla naszej stacji: START -> nowy wątek water(),
 # STOP -> stop_watering, BLOCK -> out_of_service + stop, ACTIVATE -> koniec blokady,
 # REVOKED -> zapominamy klucz i zamykamy zawór (nowy klucz przyjdzie w IDENTIFY od monitora),
+# WEATHER_ALERT / WEATHER_OK -> tylko komunikat (to Central nie autoryzuje nowych podlewań;
+# trwające kończy się normalnie),
 # REQUEST_STATUS -> wypisuje werdykt Central dla prośby z naszego menu "w".
 def handle_command(msg: dict, producer: Producer, me: EngineState) -> None:
     if msg["type"] == km.MsgType.START:
@@ -280,6 +282,11 @@ def handle_command(msg: dict, producer: Producer, me: EngineState) -> None:
         me.key = me.wrong_key = None
         print("[WM_WS_E] *** KEYS REVOKED by Central *** OUT OF SERVICE until the monitor "
               "authenticates again (menu 'a' there)")
+    elif msg["type"] == km.MsgType.WEATHER_ALERT:  # Release 2: from WM_W through Central
+        print(f"[WM_WS_E] *** WEATHER ALERT *** ({msg.get('weather')}): no new irrigations; "
+              f"{'the current one will finish' if me.watering.is_set() else 'out of service'}")
+    elif msg["type"] == km.MsgType.WEATHER_OK:
+        print("[WM_WS_E] weather alert over: back in service")
     elif msg["type"] == km.MsgType.REQUEST_STATUS:  # Central's answer to our menu "w"
         reason = f" ({msg['reason']})" if msg["reason"] else ""
         print(f"[WM_WS_E] request {msg['request_id']} by {msg['operator_id']}: "
