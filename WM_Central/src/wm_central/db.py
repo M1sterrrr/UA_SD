@@ -141,6 +141,11 @@ def list_credentials(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute("SELECT * FROM credentials ORDER BY id").fetchall()
 
 
+# Wszyscy operatorzy posortowani po ID – do snapshotu stanu dla API_Central.
+def list_operators(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM operators ORDER BY id").fetchall()
+
+
 # Czy w bazie są operatorzy? Pusta tabela = świeża baza -> run() woła seed.
 def has_operators(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM operators LIMIT 1").fetchone() is not None

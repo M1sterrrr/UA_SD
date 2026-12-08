@@ -40,6 +40,7 @@ def remember(msg: dict, verdict: str) -> None:
         "time": time.strftime("%H:%M:%S"), "request_id": msg["request_id"],
         "operator_id": msg["operator_id"], "ws_id": msg["ws_id"],
         "duration": msg["duration"], "verdict": verdict,
+        "ip": msg.get("ip", audit.UNKNOWN_IP),  # Release 2: shown by API_Central
     })
 
 
@@ -260,6 +261,50 @@ def broadcast_stations(table: StationTable, producer: Producer) -> None:
             km.publish(producer, km.FO_NOTIFICATIONS, region, "stations",
                        km.MsgType.STATIONS, stations=stations)
         time.sleep(BROADCAST_INTERVAL)
+
+
+STATE_INTERVAL = 1.0  # seconds between state snapshots for API_Central
+EVENTS_IN_STATE = 50  # the latest audit events in each snapshot
+
+
+# Pełny obraz systemu w jednym słowniku (Release 2) – to, co API_Central pokaże Frontowi:
+#   stations    – table.details() (stan, klucz: tylko odcisk, błąd, telemetria),
+#   irrigations – stacje, które teraz podlewają (mają request_id),
+#   operators   – operatorzy z bazy + ich ostatnia prośba (z recent_requests, z IP),
+#   requests    – ostatnie prośby z werdyktem (jak tabela na dashboardzie),
+#   events      – ostatnie zdarzenia z logu audytowego (najnowsze pierwsze).
+def build_state(table: StationTable, db_conn: sqlite3.Connection) -> dict:
+    stations = table.details()
+    requests = list(recent_requests)
+    operators = []
+    for row in db.list_operators(db_conn):
+        last = next((r for r in requests if r["operator_id"] == row["id"]), None)
+        operators.append({"id": row["id"], "name": row["name"], "region": row["region"],
+                          "last_request": last})
+    return {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "stations": stations,
+        "irrigations": [s for s in stations if s["request_id"]],
+        "operators": operators,
+        "requests": requests,
+        "events": [dict(row) for row in db.list_audit(db_conn, EVENTS_IN_STATE)],
+    }
+
+
+# Wątek (wzór: broadcast_stations): co 1 s publikuje STATE w wm.central.state.
+# Czyta go API_Central (M14); Central nie wie, czy ktoś słucha, więc awaria API_Central
+# nic tu nie zmienia, a po jego powrocie najnowszy stan dociera w <= 1 s.
+# Własne połączenie z bazą (jak consume): sqlite3 nie dzieli się między wątkami.
+def publish_state(table: StationTable, producer: Producer) -> None:
+    """Runs in its own thread: publish the whole system state for API_Central."""
+    db_conn = db.connect()
+    try:
+        while True:
+            km.publish(producer, km.CENTRAL_STATE, km.CENTRAL_REGION, "central",
+                       km.MsgType.STATE, **build_state(table, db_conn))
+            time.sleep(STATE_INTERVAL)
+    finally:
+        db_conn.close()
 
 
 # Zakłada tematy (z partycjami dla regionów) i ponawia co 3 s, dopóki Kafka nie odpowie.

@@ -17,9 +17,10 @@ from wm_common.cli import host_port
 # z seeda, jeśli jest pusta, 3) wspólna tabela stacji StationTable ze stacji znanych
 # z wcześniejszych logowań (wszystkie DISCONNECTED; nowe dojdą przy pierwszym AUTH),
 # 4) tematy Kafki z partycjami dla regionów (czeka na Kafkę) i jeden producent dla
-# całego programu, 5) 4 wątki w tle:
+# całego programu, 5) 5 wątków w tle:
 # kafka_handler.consume (prośby + telemetria), kafka_handler.broadcast_stations (lista
-# stacji co 2 s), admin.console (komendy z klawiatury), dashboard.serve (strona WWW).
+# stacji co 2 s), kafka_handler.publish_state (pełny stan dla API_Central co 1 s),
+# admin.console (komendy z klawiatury), dashboard.serve (strona WWW).
 # Wątek główny obsługuje serwer gniazd dla monitorów (server.serve).
 # daemon=True: wątki w tle kończą się razem z programem.
 def run() -> None:
@@ -63,13 +64,17 @@ def run() -> None:
     # One producer for the whole of Central (confluent-kafka producers are thread-safe)
     producer = km.make_producer(args.broker)
 
-    # Background threads: Kafka consumer, station broadcaster, admin console, dashboard.
+    # Background threads: Kafka consumer, station broadcaster, state publisher,
+    # admin console, dashboard.
     # The main thread runs the socket server.
     threading.Thread(
         target=kafka_handler.consume, args=(args.broker, table, producer), daemon=True
     ).start()
     threading.Thread(
         target=kafka_handler.broadcast_stations, args=(table, producer), daemon=True
+    ).start()
+    threading.Thread(
+        target=kafka_handler.publish_state, args=(table, producer), daemon=True
     ).start()
     threading.Thread(target=admin.console, args=(table, producer), daemon=True).start()
     threading.Thread(

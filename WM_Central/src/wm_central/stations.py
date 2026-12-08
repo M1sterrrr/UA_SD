@@ -289,11 +289,12 @@ class StationTable:
     # (GET /api/state w dashboard.py). Samego klucza NIE wysyłamy – tylko datę wydania
     # i odcisk (crypto.fingerprint), żeby było widać, że każda stacja ma inny.
     def details(self) -> list[dict]:
-        """Everything about every station, for Central's own dashboard."""
+        """Everything about every station, for Central's own dashboard and the
+        state snapshot. Only the key's fingerprint, never the key itself."""
         with self._lock:
             return [{"id": s.id, "location": s.location, "region": s.region, "state": s.state,
                      "operator_id": s.operator_id, "request_id": s.request_id,
-                     "flow": s.flow, "volume": s.volume,
+                     "flow": s.flow, "volume": s.volume, "elapsed": s.elapsed,
                      "key": (f"issued {s.key_created} ({fingerprint(s.key)})" if s.key
                              else "REVOKED" if s.revoked else "none"),
                      "error": "; ".join(s.errors.values()) or None}

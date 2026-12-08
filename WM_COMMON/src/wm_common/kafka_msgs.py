@@ -17,12 +17,15 @@ wm.ws.commands       ws_id        WM_Central         WM_WS_E     START, STOP, BL
 wm.ws.events         ws_id        WM_WS_E            WM_Central  TELEMETRY, FINISHED, RESUMED,
                                                                  IRRIGATION_REQUEST (menu "w"),
                                                                  KEY_CHECK (menu "k")
+wm.central.state     "central"    WM_Central         API_Central STATE (every 1 s)
+wm.central.weather   ws_id        API_Central        WM_Central  WEATHER (from M15)
 (*) the admin's "start" command
 
 Every topic has one partition per region (partition i = REGIONS[i]); a message goes to
 the partition of the region it concerns. The FO and the engine read only their region's
 partition (assign); Central reads them all (subscribe). The FO never reads wm.ws.*:
-Central relays what an operator needs.
+Central relays what an operator needs. wm.central.* (Release 2) is not about one region:
+it always uses partition 0 (CENTRAL_REGION), and Kafka keeps the state only for minutes.
 
 Release 2: wm.ws.* is encrypted. The value of every message there is the whole JSON
 encrypted with the station's own key (Fernet, wm_common.crypto); the Kafka key (ws_id)
@@ -53,12 +56,24 @@ from confluent_kafka.admin import AdminClient, NewPartitions, NewTopic
 from wm_common import crypto
 from wm_common.regions import REGIONS
 
-# Nazwy 4 tematów: wm.fo.* to rozmowa z operatorami, wm.ws.* to rozmowa ze stacjami.
+# Nazwy tematów: wm.fo.* to rozmowa z operatorami, wm.ws.* to rozmowa ze stacjami,
+# wm.central.* (Release 2) to rozmowa Central <-> API_Central.
 FO_REQUESTS = "wm.fo.requests"
 FO_NOTIFICATIONS = "wm.fo.notifications"
 WS_COMMANDS = "wm.ws.commands"
 WS_EVENTS = "wm.ws.events"
-TOPICS = (FO_REQUESTS, FO_NOTIFICATIONS, WS_COMMANDS, WS_EVENTS)
+# Central nie zależy od API_Central: tylko publikuje swój stan (STATE), a API_Central
+# odkłada alerty pogodowe (WEATHER) w temacie, który Central czyta.
+CENTRAL_STATE = "wm.central.state"
+CENTRAL_WEATHER = "wm.central.weather"
+TOPICS = (FO_REQUESTS, FO_NOTIFICATIONS, WS_COMMANDS, WS_EVENTS, CENTRAL_STATE,
+          CENTRAL_WEATHER)
+# wm.central.* dotyczy całego systemu, nie regionu: zawsze partycja 0 (pierwszy region).
+CENTRAL_REGION = REGIONS[0]
+# Snapshot co 1 s = ~86 tys. wiadomości na dobę, a liczy się tylko najnowszy, więc Kafka
+# trzyma ten temat 10 minut (domyślnie 7 dni). Kafka kasuje całe segmenty pliku, dlatego
+# segment też jest krótki (1 min) – inaczej nic nie zostałoby usunięte przez tydzień.
+TOPIC_CONFIG = {CENTRAL_STATE: {"retention.ms": "600000", "segment.ms": "60000"}}
 # Release 2: tematy stacji są szyfrowane kluczem stacji (klucz Kafki = ws_id)
 SECURE_TOPICS = (WS_COMMANDS, WS_EVENTS)
 
@@ -100,6 +115,10 @@ class MsgType(StrEnum):
         "REQUEST_STATUS"  # request_id, operator_id, ws_id, region, status, reason
     )
     STATIONS = "STATIONS"  # stations: [{id, location, region, state}, ...]
+    # wm.central.state: everything API_Central serves (Central's view of the whole system)
+    STATE = "STATE"  # time, stations, irrigations, operators, requests, events
+    # wm.central.weather: a weather alert from WM_W through API_Central (used from M15)
+    WEATHER = "WEATHER"  # ws_id, alert, city, temp, description
 
 
 # Etapy odpowiedzi Central na prośbę: RECEIVED -> AUTHORIZED albo DENIED.
@@ -260,7 +279,7 @@ def make_producer(broker: tuple[str, int]) -> Producer:
     return Producer(base_config(broker))
 
 
-# Tworzy nasze 4 tematy (po jednej partycji na region), jeśli jeszcze nie istnieją.
+# Tworzy nasze tematy (po jednej partycji na region), jeśli jeszcze nie istnieją.
 # Temat założony wcześniej z mniejszą liczbą partycji (np. stary, z 1 partycją) dostaje
 # brakujące partycje. Liczbę partycji można tylko ZWIĘKSZYĆ, nigdy zmniejszyć.
 # Wołają ją: Central na starcie (przed pierwszą publikacją) i new_consumer().
@@ -270,7 +289,9 @@ def ensure_topics(broker: tuple[str, int]) -> None:
     can't write to a partition that doesn't exist.)"""
     admin = AdminClient(base_config(broker))
     wanted = [
-        NewTopic(t, num_partitions=len(REGIONS), replication_factor=1) for t in TOPICS
+        NewTopic(t, num_partitions=len(REGIONS), replication_factor=1,
+                 config=TOPIC_CONFIG.get(t, {}))
+        for t in TOPICS
     ]
     # without a timeout this waits silently for as long as Kafka is down
     for future in admin.create_topics(wanted, request_timeout=10).values():
