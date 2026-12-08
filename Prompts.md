@@ -57,3 +57,5 @@ go through the whole repo and find every place that still assumes the old authen
 encrypt the kafka traffic between central and the stations with each station’s key (the one we already issue after auth). find every place that publishes or reads station kafka messages and wire encrypt/decrypt in, including decrypt failures shown somehow. no extra features.
 
 add a tooggle to fake a wrong station key, so we can demo the unintelligible-messages case. find every place that encrypts/decrypts with the real key and route it through that, plus don’t start irrigation while the station has a key error.
+
+make a separate rest api process next to central that only follows the state central already publishes, expose the usual read endpoints plus weather write for wm_w behind an api key. same package, new entrypoint. 
