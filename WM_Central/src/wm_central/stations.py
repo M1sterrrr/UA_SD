@@ -5,7 +5,7 @@
 """CENTRAL's live view of every station, shared by all threads."""
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from wm_common.crypto import fingerprint
 from wm_common.states import WSState
@@ -27,7 +27,9 @@ class Station:
     blocked: bool = False           # Central's order "out of service" (not a health state)
     key: str | None = None          # Release 2: its symmetric key (db.ws_keys), after AUTH
     key_created: str | None = None  # when Central issued that key
-    error: str | None = None        # e.g. "Unintelligible messages" (wrong key), else None
+    # "Unintelligible messages" per channel ("Kafka", "socket"): each one is set and
+    # cleared by its own channel, so a good socket can't hide a bad Kafka key
+    errors: dict[str, str] = field(default_factory=dict)
 
 
 # Bezpieczna wątkowo tabela stacji. Metody zwracają powód odmowy (str) albo None/True.
@@ -211,14 +213,18 @@ class StationTable:
             station = self._stations.get(ws_id)
             return station.key if station else None
 
-    # Ustawia (tekst) albo kasuje (None) błąd stacji. True tylko przy ZMIANIE, żeby
-    # kafka_handler wypisał i zapisał w audycie błąd raz, a nie przy każdej wiadomości.
-    def set_error(self, ws_id: str, error: str | None) -> bool:
+    # Ustawia (tekst) albo kasuje (None) błąd stacji na kanale `channel` ("Kafka" albo
+    # "socket"). True tylko przy ZMIANIE, żeby błąd został wypisany i zapisany w audycie
+    # raz, a nie przy każdej wiadomości.
+    def set_error(self, ws_id: str, channel: str, error: str | None) -> bool:
         with self._lock:
             station = self._stations.get(ws_id)
-            if station is None or station.error == error:
+            if station is None or station.errors.get(channel) == error:
                 return False
-            station.error = error
+            if error is None:
+                del station.errors[channel]
+            else:
+                station.errors[channel] = error
         self.print_table()
         return True
 
@@ -246,7 +252,7 @@ class StationTable:
                      "flow": s.flow, "volume": s.volume,
                      "key": (f"issued {s.key_created} ({fingerprint(s.key)})" if s.key
                              else "none"),
-                     "error": s.error}
+                     "error": "; ".join(s.errors.values()) or None}
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]
 
     # Wypisuje tabelę stacji w terminalu Central – wołana po każdej zmianie stanu.
@@ -256,6 +262,6 @@ class StationTable:
                      f"key {fingerprint(s.key) if s.key else '-':<8}  {s.location}"
                      + (f"  [request {s.request_id} by {s.operator_id}]"
                         if s.state == WSState.WATERING else "")
-                     + (f"  !! {s.error}" if s.error else "")
+                     + "".join(f"  !! {e}" for e in s.errors.values())
                      for s in sorted(self._stations.values(), key=lambda s: s.id)]
         print("\n".join(["[WM_Central] stations:", *lines]))

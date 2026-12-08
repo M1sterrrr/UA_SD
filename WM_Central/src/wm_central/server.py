@@ -6,6 +6,9 @@
 # Release 2: całe połączenie idzie przez TLS (moduł ssl, certyfikat z certs/make_certs.sh),
 # więc token z AUTH i wszystko po nim jest zaszyfrowane. SSLSocket ma te same recv/sendall
 # co zwykłe gniazdo, więc protocol.py i messages.py zostają bez zmian.
+# Od M10 wiadomości PO AUTH (PING, LEAK, RECOVERED i odpowiedzi) są dodatkowo szyfrowane
+# kluczem stacji (send/recv z `key`): kto nie ma klucza tej stacji, nie podszyje się pod
+# jej monitor nawet z działającym połączeniem TLS.
 """CENTRAL's socket server: one thread per connected WM_WS_M."""
 import os
 import socket
@@ -15,9 +18,10 @@ import threading
 from confluent_kafka import Producer
 
 from wm_central import audit, db, registry
+from wm_central.kafka_handler import intelligible, unintelligible
 from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
-from wm_common.crypto import fingerprint
+from wm_common.crypto import Unintelligible, fingerprint
 from wm_common.messages import Message, OpCode, recv, send
 from wm_common.states import WSState
 
@@ -93,7 +97,8 @@ def handle_report(
 # Ciało wątku jednego monitora, od połączenia do rozłączenia: authenticate -> klucz stacji
 # (station_key) -> table.connect (odrzuca drugi monitor z tym samym ID) ->
 # OK#lokalizacja#region#klucz -> pętla
-# recv / handle_report / send. Blok finally zawsze ustawia DISCONNECTED, gdy połączenie
+# recv / handle_report / send, od tej chwili szyfrowane kluczem stacji. Wiadomości, której nie
+# da się odszyfrować, nie wykonujemy: błąd stacji (kanał "socket") + KO, połączenie trwa. Blok finally zawsze ustawia DISCONNECTED, gdy połączenie
 # się skończy (rozłączenie, błąd albo timeout). Audyt: AUTH_OK / AUTH_FAILED, każda
 # wiadomość inna niż PING (LEAK, RECOVERED) i DISCONNECTED – zawsze z IP monitora.
 def handle_monitor(
@@ -142,13 +147,20 @@ def handle_monitor(
                 audit.event(ws_id, ip, "AUTH_OK", f"{location}, {region}, "
                                                   f"key {fingerprint(key['key'])}")
                 conn.settimeout(MONITOR_TIMEOUT)  # silence this long = monitor is gone
+                secret = key["key"]
                 while True:
-                    msg = recv(conn)
+                    try:
+                        msg = recv(conn, secret)
+                    except Unintelligible:  # the monitor uses another key (or bytes changed)
+                        unintelligible(ws_id, table, "socket", ip)
+                        send(conn, Message(OpCode.KO, ["unintelligible message"]), secret)
+                        continue
+                    intelligible(ws_id, table, "socket", ip)
                     reply = handle_report(msg, ws_id, table, producer)
                     if msg.op != OpCode.PING:  # heartbeats would flood the logs
                         print(f"[WM_Central] {ws_id}: {msg.to_text()}")
                         audit.event(ws_id, ip, str(msg.op), f"reply {reply.to_text()}")
-                    send(conn, reply)
+                    send(conn, reply, secret)
             finally:
                 table.set_state(ws_id, WSState.DISCONNECTED)
                 audit.event(ws_id, ip, "DISCONNECTED", "monitor connection closed")

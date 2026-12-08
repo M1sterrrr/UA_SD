@@ -226,19 +226,23 @@ def handle_finished(msg: dict, table: StationTable, db_conn: sqlite3.Connection,
 
 # Wiadomości stacji `ws_id` nie da się odszyfrować (inny klucz po jej stronie albo zmienione
 # bajty): błąd widoczny na dashboardzie i w terminalu, w audycie – raz, przy pierwszej.
-def unintelligible(ws_id: str, table: StationTable) -> None:
+# `channel` = skąd przyszła: "Kafka" (wm.ws.events, tu) albo "socket" (monitor, server.py).
+def unintelligible(ws_id: str, table: StationTable, channel: str,
+                   ip: str = audit.UNKNOWN_IP) -> None:
     error = f"Unable to connect to WS {ws_id}. Unintelligible messages."
-    if table.set_error(ws_id, error):
-        print(f"[WM_Central] {error}")
-        audit.event(ws_id, audit.UNKNOWN_IP, "UNINTELLIGIBLE",
-                    f"{km.WS_EVENTS} message can't be decrypted with the station's key")
+    if table.set_error(ws_id, channel, error):
+        print(f"[WM_Central] {error} ({channel})")
+        audit.event(ws_id, ip, "UNINTELLIGIBLE",
+                    f"{channel} message can't be decrypted with the station's key")
 
 
-# Wiadomość stacji znowu dała się odszyfrować: błąd znika sam (klucze znowu się zgadzają).
-def intelligible(ws_id: str, table: StationTable) -> None:
-    if table.set_error(ws_id, None):
-        print(f"[WM_Central] {ws_id}: messages can be decrypted again")
-        audit.event(ws_id, audit.UNKNOWN_IP, "INTELLIGIBLE", "station's messages readable again")
+# Wiadomość stacji z kanału `channel` znowu dała się odszyfrować: błąd tego kanału znika
+# sam (klucze znowu się zgadzają).
+def intelligible(ws_id: str, table: StationTable, channel: str,
+                 ip: str = audit.UNKNOWN_IP) -> None:
+    if table.set_error(ws_id, channel, None):
+        print(f"[WM_Central] {ws_id}: {channel} messages can be decrypted again")
+        audit.event(ws_id, ip, "INTELLIGIBLE", f"{channel} messages readable again")
 
 
 BROADCAST_INTERVAL = 2.0  # seconds between station lists sent to the operators
@@ -302,12 +306,12 @@ def consume(broker: tuple[str, int], table: StationTable, producer: Producer) ->
             try:
                 received = km.poll_with_topic(consumer, secret_of=table.key_of)
             except km.UnintelligibleMessage as e:
-                unintelligible(e.key, table)
+                unintelligible(e.key, table, "Kafka")
                 continue
             if received is None:
                 continue
             if received.topic == km.WS_EVENTS:
-                intelligible(received.key, table)
+                intelligible(received.key, table, "Kafka")
             msg = received.msg
             try:
                 if msg["type"] == km.MsgType.IRRIGATION_REQUEST:

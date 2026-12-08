@@ -2,11 +2,15 @@
 # np. "AUTH#WS2". Moduł zamienia taki tekst na obiekt Message i z powrotem, a funkcje
 # send()/recv() łączą to z ramkami z protocol.py. Używają go: Central (server.py),
 # WM_WS_M (rozmowa z Central i z silnikiem) oraz WM_WS_E (odpowiedzi dla monitora).
+# Release 2: z kluczem stacji (`key`) tekst wiadomości jest szyfrowany (crypto.encrypt)
+# przed włożeniem do ramki – tak monitor i Central rozmawiają po AUTH. Szyfrogram Fernet
+# to base64, więc nie zawiera STX, ETX ani "#" i ramki działają bez zmian.
 """Structure of the DATA part of a socket frame: OPCODE#field1#field2..."""
 import socket
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from wm_common import crypto
 from wm_common.protocol import recv_msg, send_msg
 
 SEPARATOR = "#"
@@ -60,15 +64,20 @@ class Message:
         return cls(OpCode(op), fields)
 
 
-# Wysyła obiekt Message: to_text() + send_msg() (ramka i czekanie na ACK).
-# Główna funkcja wysyłania w Central, monitorze i silniku.
-def send(sock: socket.socket, message: Message) -> None:
-    """Send a Message as a framed, ACKed socket message."""
-    send_msg(sock, message.to_text())
+# Wysyła obiekt Message: to_text() (+ szyfrowanie kluczem `key`, jeśli podany)
+# + send_msg() (ramka i czekanie na ACK). Główna funkcja wysyłania w Central, monitorze
+# i silniku.
+def send(sock: socket.socket, message: Message, key: str | None = None) -> None:
+    """Send a Message as a framed, ACKed socket message (encrypted with `key` if given)."""
+    text = message.to_text()
+    send_msg(sock, crypto.encrypt(key, text) if key else text)
 
 
-# Odbiera jedną wiadomość: recv_msg() (ramka + ACK) + from_text(). Blokuje, dopóki coś
-# nie przyjdzie albo nie minie timeout gniazda (wtedy TimeoutError).
-def recv(sock: socket.socket) -> Message:
-    """Receive one framed socket message and parse it into a Message."""
-    return Message.from_text(recv_msg(sock))
+# Odbiera jedną wiadomość: recv_msg() (ramka + ACK) + odszyfrowanie kluczem `key` (jeśli
+# podany) + from_text(). Blokuje, dopóki coś nie przyjdzie albo nie minie timeout gniazda
+# (wtedy TimeoutError). Zły klucz albo zmienione bajty -> crypto.Unintelligible.
+def recv(sock: socket.socket, key: str | None = None) -> Message:
+    """Receive one framed socket message and parse it into a Message.
+    With `key` it is decrypted first (crypto.Unintelligible if that fails)."""
+    text = recv_msg(sock)
+    return Message.from_text(crypto.decrypt(key, text) if key else text)

@@ -7,7 +7,8 @@
 # Release 2: zanim stacja połączy się z Central, musi być zarejestrowana w WM_Registry
 # (menu "r", HTTPS – registry.py); token trzyma plik wm_ws_m_<id>.json.
 # Od M8 Central po AUTH odsyła klucz symetryczny stacji; monitor trzyma go TYLKO w pamięci
-# i przekazuje silnikowi w IDENTIFY (silnik szyfruje nim Kafkę od M9).
+# i przekazuje silnikowi w IDENTIFY (silnik szyfruje nim Kafkę od M9). Od M10 monitor
+# szyfruje nim też swoje wiadomości do Central (PING, LEAK, RECOVERED) i odszyfrowuje odpowiedzi.
 import argparse
 import os
 import socket
@@ -16,7 +17,7 @@ import threading
 import time
 
 from wm_common.cli import host_port, my_ip
-from wm_common.crypto import fingerprint
+from wm_common.crypto import Unintelligible, fingerprint
 from wm_common.messages import CENTRAL_DOWN, CENTRAL_UP, Message, OpCode, recv, send
 from wm_common.regions import REGIONS
 from wm_ws_m.registry import RegistryClient, RegistryError
@@ -125,6 +126,8 @@ class CentralLink:
     # RECOVERED albo LEAK, jeśli nie -> PING (heartbeat). Najpierw clear(), potem odczyt
     # `healthy`, więc zmiana w międzyczasie nie zginie (zdarzenie znowu będzie ustawione).
     # Błąd połączenia -> _drop() i ponowne connect(), które samo odeśle aktualny stan.
+    # Wiadomości są szyfrowane kluczem stacji (od M10); odpowiedź, której nie da się
+    # odszyfrować -> komunikat "Unintelligible messages", połączenie zostaje.
     def run(self) -> None:
         """Runs in its own thread: the only user of the socket to Central."""
         while True:
@@ -137,8 +140,12 @@ class CentralLink:
                 op = OpCode.PING
             try:
                 assert self.sock is not None
-                send(self.sock, Message(op, [self.ws_id]))
-                reply = recv(self.sock)
+                send(self.sock, Message(op, [self.ws_id]), self.key)
+                reply = recv(self.sock, self.key)
+            except Unintelligible:
+                print("[WM_WS_M] Unintelligible messages with WM_Central "
+                      "(its answer can't be decrypted with our key)")
+                continue
             except (OSError, ValueError) as e:
                 print(f"[WM_WS_M] lost connection to WM_Central ({e}), reconnecting")
                 self._drop()
