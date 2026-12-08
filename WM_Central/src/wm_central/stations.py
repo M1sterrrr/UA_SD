@@ -70,7 +70,7 @@ class StationTable:
 
     # Sprawdza i rezerwuje stację w JEDNYM kroku pod blokadą (AVAILABLE -> WATERING),
     # więc dwie prośby naraz nie dostaną tej samej stacji. Stacja musi leżeć w regionie
-    # proszącego. Wołana z kafka_handler.handle_request. Zwraca powód odmowy albo None.
+    # proszącego i nie mieć błędu klucza (Release 2: nie odczytałaby START-u). Wołana z kafka_handler.handle_request. Zwraca powód odmowy albo None.
     def reserve(self, ws_id: str, request_id: str, operator_id: str,
                 region: str) -> str | None:
         """Check AND claim in one locked step: AVAILABLE -> WATERING.
@@ -83,6 +83,8 @@ class StationTable:
                 return f"station is in region {station.region}, not {region}"
             if station.state != WSState.AVAILABLE:
                 return f"station is {station.state}"
+            if station.errors:  # it could not read our START (or we its telemetry)
+                return "Unintelligible messages with the station (key mismatch)"
             station.state = WSState.WATERING
             station.request_id = request_id
             station.operator_id = operator_id

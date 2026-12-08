@@ -323,6 +323,7 @@ def consume(broker: tuple[str, int], table: StationTable, producer: Producer) ->
                     handle_finished(msg, table, db_conn, producer)
                 elif msg["type"] == km.MsgType.RESUMED:
                     handle_resumed(msg, table, db_conn, producer)
+                # KEY_CHECK: nothing to do - intelligible() above already cleared the error
             except (KeyError, ValueError) as e:  # a missing field, or an unknown region
                 print(f"[WM_Central] ignoring incomplete message ({e!r})")
     finally:

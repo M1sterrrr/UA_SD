@@ -15,7 +15,8 @@ wm.fo.notifications  operator_id  WM_Central         WM_FO       REQUEST_STATUS,
 wm.ws.commands       ws_id        WM_Central         WM_WS_E     START, STOP, BLOCK, ACTIVATE,
                                                                  REQUEST_STATUS
 wm.ws.events         ws_id        WM_WS_E            WM_Central  TELEMETRY, FINISHED, RESUMED,
-                                                                 IRRIGATION_REQUEST (menu "w")
+                                                                 IRRIGATION_REQUEST (menu "w"),
+                                                                 KEY_CHECK (menu "k")
 (*) the admin's "start" command
 
 Every topic has one partition per region (partition i = REGIONS[i]); a message goes to
@@ -88,6 +89,8 @@ class MsgType(StrEnum):
     FINISHED = "FINISHED"  # ws_id, request_id, operator_id, volume, duration, reason
     # engine restarted and continues an irrigation it had saved before it went down
     RESUMED = "RESUMED"  # ws_id, request_id, operator_id, duration, elapsed, volume
+    # the engine's key changed (menu "k"): "can you still read me?" - nothing else to do
+    KEY_CHECK = "KEY_CHECK"  # ws_id
     # wm.fo.notifications: the station failed while watering; it may still be RESUMED
     INTERRUPTED = "INTERRUPTED"  # ws_id, request_id, operator_id
     # wm.fo.notifications, wm.ws.commands (answer to the menu "w")

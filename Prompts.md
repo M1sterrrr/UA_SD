@@ -55,3 +55,5 @@ central shouldnt keep a hardcoded stations table anymore. stations register in W
 go through the whole repo and find every place that still assumes the old authentication shape or that should show/store the key. Then make those changes: Central issues/persists the key, puts it in the AUTH OK reply, monitor and engine carry it through IDENTIFY, and anywhere we log or show it use a fingerprint instead of the raw key. Don't invent extra features beyond that.
 
 encrypt the kafka traffic between central and the stations with each station’s key (the one we already issue after auth). find every place that publishes or reads station kafka messages and wire encrypt/decrypt in, including decrypt failures shown somehow. no extra features.
+
+add a tooggle to fake a wrong station key, so we can demo the unintelligible-messages case. find every place that encrypts/decrypts with the real key and route it through that, plus don’t start irrigation while the station has a key error.

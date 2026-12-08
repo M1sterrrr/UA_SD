@@ -16,7 +16,7 @@ from confluent_kafka import Consumer, KafkaException, Producer
 
 from wm_common import kafka_msgs as km
 from wm_common.cli import host_port, my_ip
-from wm_common.crypto import fingerprint
+from wm_common.crypto import fingerprint, new_key
 from wm_common.messages import CENTRAL_DOWN, Message, OpCode, recv, send
 
 
@@ -34,6 +34,7 @@ class EngineState:
         self.location: str | None = None
         self.region: str | None = None  # the station's region (F2b: our Kafka partition)
         self.key: str | None = None  # Release 2: symmetric key from Central (memory only)
+        self.wrong_key: str | None = None  # menu "k": a key Central doesn't know (simulation)
         self.fault = threading.Event()  # menu "f": simulated fault (answer KO)
         self.stop_watering = threading.Event()  # menu "s": end the irrigation now
         self.out_of_service = threading.Event()  # Central's BLOCK (until ACTIVATE)
@@ -42,6 +43,11 @@ class EngineState:
         self.supervised = threading.Event()  # a monitor is connected and has identified us
         self.central_up: bool | None = None  # per the monitor; None = unknown (no monitor)
 
+    # Klucz, którym silnik NAPRAWDĘ szyfruje i odszyfrowuje Kafkę: zwykle ten od Central,
+    # a po "k" – zepsuty (symulacja zmiany klucza tylko po stronie stacji).
+    def secret(self) -> str | None:
+        return self.wrong_key or self.key
+
 
 RETRY_DELAY = 3.0  # seconds between attempts to reach the monitor
 # where the running irrigation is saved (each station has its own file there)
@@ -49,7 +55,7 @@ STATE_DIR = os.environ.get("WM_STATE_DIR", ".")
 LISTEN_TIMEOUT = 2.0  # max wait for Kafka before answering IDENTIFY (monitor waits 3 s)
 
 MENU = ("[WM_WS_E] menu: w <operator_id> <seconds> = water (e.g. w OP1 30), "
-        "s = stop watering, f = toggle simulated fault")
+        "s = stop watering, f = toggle simulated fault, k = toggle wrong encryption key")
 
 
 # Menu "w OP1 30": silnik prosi Central o podlewanie jak FO (IRRIGATION_REQUEST, ale
@@ -76,13 +82,36 @@ def request_watering(producer: Producer, me: EngineState, words: list[str]) -> N
         return
     request_id = km.new_request_id()
     km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.IRRIGATION_REQUEST,
-               secret=me.key, request_id=request_id, operator_id=operator_id,
+               secret=me.secret(), request_id=request_id, operator_id=operator_id,
                ws_id=me.ws_id, duration=duration, region=me.region, ip=my_ip())
     print(f"[WM_WS_E] request {request_id} sent to Central: {duration} s for {operator_id}")
 
 
+# Menu "k": przełącza silnik między kluczem od Central a losowym, którego Central nie zna
+# (symulacja incydentu "klucz zmieniony po jednej stronie"). Od razu wysyła KEY_CHECK nowym
+# kluczem, żeby Central od razu wiedział: zły klucz -> błąd "Unintelligible messages",
+# poprawny -> błąd znika. W trakcie podlewania odmawia: Central nie odczytałby FINISHED
+# i stacja zostałaby u niego na zawsze WATERING.
+def toggle_wrong_key(producer: Producer, me: EngineState) -> None:
+    if me.ws_id is None or me.region is None or me.key is None:
+        print("[WM_WS_E] no key yet: wait until the monitor identifies us")
+        return
+    if me.watering.is_set():
+        print("[WM_WS_E] watering: stop it first (s), otherwise Central could not read FINISHED")
+        return
+    me.wrong_key = None if me.wrong_key else new_key()
+    if me.wrong_key:
+        print(f"[WM_WS_E] using a WRONG key {fingerprint(me.wrong_key)} "
+              f"(Central's is {fingerprint(me.key)})")
+    else:
+        print(f"[WM_WS_E] back to Central's key {fingerprint(me.key)}")
+    km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.KEY_CHECK,
+               secret=me.secret(), ws_id=me.ws_id)
+
+
 # Wątek menu klawiatury: w = request_watering, f = włącz/wyłącz awarię (włączenie
-# przerywa też podlewanie, a monitor zobaczy KO przy następnym HEALTH), s = stop.
+# przerywa też podlewanie, a monitor zobaczy KO przy następnym HEALTH), s = stop,
+# k = toggle_wrong_key.
 def keyboard_loop(me: EngineState, producer: Producer) -> None:
     """Runs in its own thread: the station's local menu."""
     print(MENU)
@@ -104,6 +133,8 @@ def keyboard_loop(me: EngineState, producer: Producer) -> None:
                 print("[WM_WS_E] fault simulated, answering KO")
         elif choice == "s":
             me.stop_watering.set()  # the watering thread notices within a second
+        elif choice == "k":
+            toggle_wrong_key(producer, me)
         else:
             print(MENU)
 
@@ -172,7 +203,7 @@ def water(producer: Producer, msg: dict, me: EngineState,
         flow = round(random.uniform(18, 22), 1)  # L/min, a slightly noisy sensor
         volume += flow / 60  # litres that flowed during this one second
         km.publish(producer, km.WS_EVENTS, region, ws_id, km.MsgType.TELEMETRY,
-                   secret=me.key, ws_id=ws_id, request_id=rid, operator_id=op, flow=flow,
+                   secret=me.secret(), ws_id=ws_id, request_id=rid, operator_id=op, flow=flow,
                    volume=round(volume, 2), elapsed=elapsed)
         print(f"[WM_WS_E] {flow} L/min, {volume:.2f} L ({elapsed}/{duration} s)")
         save_watering(saved | {"elapsed": elapsed, "volume": round(volume, 2)})
@@ -186,7 +217,7 @@ def water(producer: Producer, msg: dict, me: EngineState,
     else:
         reason = km.EndReason.TIME_LIMIT
     km.publish(producer, km.WS_EVENTS, region, ws_id, km.MsgType.FINISHED,
-               secret=me.key, ws_id=ws_id, request_id=rid, operator_id=op, volume=round(volume, 2),
+               secret=me.secret(), ws_id=ws_id, request_id=rid, operator_id=op, volume=round(volume, 2),
                duration=elapsed, reason=reason)
     forget_watering(ws_id)  # only now: a crash before this line resends FINISHED
     me.watering.clear()
@@ -209,7 +240,7 @@ def resume_watering(producer: Producer, me: EngineState) -> None:
     print(f"[WM_WS_E] unfinished irrigation {saved['request_id']} found "
           f"({elapsed}/{saved['duration']} s, {volume} L): resuming it")
     km.publish(producer, km.WS_EVENTS, me.region, me.ws_id, km.MsgType.RESUMED,
-               secret=me.key, ws_id=me.ws_id, request_id=saved["request_id"],
+               secret=me.secret(), ws_id=me.ws_id, request_id=saved["request_id"],
                operator_id=saved["operator_id"], duration=saved["duration"],
                elapsed=elapsed, volume=volume)
     me.watering.set()  # at once, so a quick second IDENTIFY can't resume it twice
@@ -256,7 +287,7 @@ def command_loop(consumer: Consumer, producer: Producer, me: EngineState,
     assigned = None  # the region whose partition we read
 
     def our_key(ws_id: str) -> str | None:  # only our own station's messages
-        return me.key if ws_id == me.ws_id else None
+        return me.secret() if ws_id == me.ws_id else None
 
     try:
         while not stop.is_set():
