@@ -61,3 +61,5 @@ add a tooggle to fake a wrong station key, so we can demo the unintelligible-mes
 make a separate rest api process next to central that only follows the state central already publishes, expose the usual read endpoints plus weather write for wm_w behind an api key. same package, new entrypoint. 
 
 wire weather alerts from wm_w into central: bad weather puts the station out of service for new irrigations (running one finishes), clear alert brings it back, tell the engine and show it on the dashboard. find every place that needs that.
+
+according to the next milestone add the wather office module, make it every few seconds pull stations from the api, check openweather for frost/rain, push the result back, key is already in env

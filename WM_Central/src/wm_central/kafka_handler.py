@@ -253,8 +253,9 @@ def intelligible(ws_id: str, table: StationTable, channel: str,
 # nie przerywa). Nowy błąd WM_W ("Unable to access the weather...") -> audyt WEATHER_ERROR.
 def handle_weather(msg: dict, table: StationTable, producer: Producer) -> None:
     ws_id, alert, error = msg["ws_id"], bool(msg["alert"]), msg.get("error")
-    weather = (f"{msg['city']}: {msg.get('temp')} °C, {msg.get('description')}"
-               if msg.get("city") else None)
+    # no temperature = WM_W couldn't get the weather (error): keep the last description
+    weather = (f"{msg.get('city')}: {msg['temp']} °C, {msg.get('description')}"
+               if msg.get("temp") is not None else None)
     changed = table.set_weather(ws_id, alert, weather, error)
     if changed is None:
         print(f"[WM_Central] weather for unknown station {ws_id} ignored")

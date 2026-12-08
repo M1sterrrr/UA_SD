@@ -1,0 +1,15 @@
+# Pakiet wm-w (Release 2): WM_W, Weather Control Office. [project.scripts] tworzy komendę
+# WM_W -> funkcja main() z wm_w/__init__.py. Tylko biblioteka standardowa (urllib, json).
+[project]
+name = "wm-w"
+version = "0.1.0"
+description = "WM_W: checks the weather of every station on OpenWeather and reports alerts to API_Central"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+WM_W = "wm_w:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
