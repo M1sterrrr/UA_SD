@@ -47,6 +47,16 @@ def healthy_state(station: Station) -> WSState:
     return WSState.AVAILABLE
 
 
+# Komunikat o niedostępnej stacji (tekst z guía R2): odmowa podlewania (reserve) i karta
+# stacji na dashboardzie Central i na Froncie (details -> "error"). None = stacja dostępna.
+def unavailable(station: Station) -> str | None:
+    if station.state == WSState.OUT_OF_SERVICE:
+        return f"{station.id} not available. WS out of service."
+    if station.state == WSState.DISCONNECTED:
+        return f"{station.id} not available. WS disconnected."
+    return None
+
+
 # Bezpieczna wątkowo tabela stacji. Metody zwracają powód odmowy (str) albo None/True.
 # print_table() jest wołane PO wyjściu z bloku `with self._lock`, bo samo bierze blokadę,
 # a threading.Lock nie jest wielowejściowy (drugie acquire w tym samym wątku = zakleszczenie).
@@ -110,8 +120,8 @@ class StationTable:
                 return f"station is in region {station.region}, not {region}"
             if station.state != WSState.AVAILABLE:
                 if station.weather_alert and station.state == WSState.OUT_OF_SERVICE:
-                    return f"weather alert ({station.weather})"
-                return f"station is {station.state}"
+                    return f"{unavailable(station)} (weather alert: {station.weather})"
+                return unavailable(station) or f"station is {station.state}"
             if station.errors:  # it could not read our START (or we its telemetry)
                 return "Unintelligible messages with the station (key mismatch)"
             station.state = WSState.WATERING
@@ -336,7 +346,8 @@ class StationTable:
                      "flow": s.flow, "volume": s.volume, "elapsed": s.elapsed,
                      "key": (f"issued {s.key_created} ({fingerprint(s.key)})" if s.key
                              else "REVOKED" if s.revoked else "none"),
-                     "error": "; ".join(s.errors.values()) or None,
+                     "error": "; ".join(e for e in [*s.errors.values(), unavailable(s)] if e)
+                              or None,
                      "weather_alert": s.weather_alert, "weather": s.weather,
                      "weather_error": s.weather_error}
                     for s in sorted(self._stations.values(), key=lambda s: s.id)]

@@ -85,3 +85,5 @@ as railway is working, well be switching to that. make all the prep for railway 
 due to the limits of free plan of railway i cannot have the front as a different block, change the docker compose files in a way that ill be turned on locally
 
 go through the r1 and r2 specs and correction guides and compare them with the repo. tell me what's done, what's missing and what could cost me points at the evaluation. don't edit anything
+
+think about which error messages from the correction guide are still missing and add them where they're missing, with as few changes as possible

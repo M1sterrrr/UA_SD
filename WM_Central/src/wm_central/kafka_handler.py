@@ -231,7 +231,7 @@ def handle_finished(msg: dict, table: StationTable, db_conn: sqlite3.Connection,
 # `channel` = skąd przyszła: "Kafka" (wm.ws.events, tu) albo "socket" (monitor, server.py).
 def unintelligible(ws_id: str, table: StationTable, channel: str,
                    ip: str = audit.UNKNOWN_IP) -> None:
-    error = f"Unable to connect to WS {ws_id}. Unintelligible messages."
+    error = f"Unable to connect to {ws_id}. Unintelligible messages."
     if table.set_error(ws_id, channel, error):
         print(f"[WM_Central] {error} ({channel})")
         audit.event(ws_id, ip, "UNINTELLIGIBLE",
