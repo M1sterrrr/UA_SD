@@ -13,6 +13,5 @@ ENV PYTHONUNBUFFERED=1 \
 COPY . .
 RUN uv sync --frozen --no-dev --package wm-w && mkdir -p /data
 
-VOLUME /data
 STOPSIGNAL SIGINT
 ENTRYPOINT ["WM_W"]

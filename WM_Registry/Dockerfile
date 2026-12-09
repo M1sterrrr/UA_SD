@@ -14,7 +14,6 @@ ENV PYTHONUNBUFFERED=1 \
 COPY . .
 RUN uv sync --frozen --no-dev --package wm-registry && mkdir -p /data
 
-VOLUME /data
 EXPOSE 8443
 STOPSIGNAL SIGINT
 ENTRYPOINT ["WM_Registry"]

@@ -19,8 +19,6 @@ COPY . .
 # Instaluje tylko wm-central (+ wm-common) w wersjach z uv.lock (--frozen), bez narzędzi dev.
 RUN uv sync --frozen --no-dev --package wm-central && mkdir -p /data
 
-# The database lives in a volume, so it survives when the container is replaced
-VOLUME /data
 EXPOSE 5500 8080 8000
 # `docker stop` sends Ctrl+C, so our KeyboardInterrupt handler runs
 STOPSIGNAL SIGINT
