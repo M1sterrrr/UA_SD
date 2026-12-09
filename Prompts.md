@@ -63,3 +63,5 @@ make a separate rest api process next to central that only follows the state cen
 wire weather alerts from wm_w into central: bad weather puts the station out of service for new irrigations (running one finishes), clear alert brings it back, tell the engine and show it on the dashboard. find every place that needs that.
 
 according to the next milestone add the wather office module, make it every few seconds pull stations from the api, check openweather for frost/rain, push the result back, key is already in env
+
+add a public only front that gets seperated by admin and doesnt have any buttons, make it similar to what already exists, it should proxy to the api and not stop irrigations etc when it goes down

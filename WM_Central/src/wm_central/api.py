@@ -12,7 +12,8 @@
 #   GET    /operators          operatorzy + ich ostatnia prośba (z IP)
 #   GET    /requests           ostatnie prośby z werdyktem
 #   GET    /events             ostatnie zdarzenia z logu audytowego
-#   GET    /weather            ostatnie dane pogodowe od WM_W dla każdej stacji
+#   GET    /weather            ostatnie dane pogodowe od WM_W dla każdej stacji + "wm_w_age"
+#                              (ile s temu WM_W ostatnio coś przysłał; null = nigdy)
 #   PUT    /weather/<ws_id>    WM_W: dane pogodowe / alert -> WEATHER w wm.central.weather
 #   DELETE /weather/<ws_id>    WM_W: odwołanie alertu (WEATHER z alert=false)
 # Odpowiedź GET: {"central": "OK" albo "WM_Central not responding", "updated": czas
@@ -42,6 +43,7 @@ CENTRAL_DOWN = "WM_Central not responding"
 _lock = threading.Lock()
 _latest: dict = {"state": None, "received": 0.0}
 _weather: dict[str, dict] = {}
+_last_weather = {"received": 0.0}  # time.monotonic() of WM_W's latest PUT/DELETE
 
 
 # Wątek: łączy się z Kafką (ponawia co 3 s, jak Central), czyta partycję 0 tematu
@@ -109,8 +111,10 @@ def make_handler(producer: Producer, api_key: str) -> type[BaseHTTPRequestHandle
                 # copy under the lock, then answer: central_status() takes the lock
                 # itself, and a threading.Lock can't be taken twice by one thread
                 with _lock:
-                    weather = dict(_weather)
-                self.reply(200, {"central": central_status(), "data": weather})
+                    weather, received = dict(_weather), _last_weather["received"]
+                age = round(time.monotonic() - received, 1) if received else None
+                self.reply(200, {"central": central_status(), "wm_w_age": age,
+                                 "data": weather})
             elif len(parts) == 1 and parts[0] in ("stations", "irrigations", "operators",
                                                   "requests", "events"):
                 self.reply(200, answer(parts[0]))
@@ -162,6 +166,7 @@ def make_handler(producer: Producer, api_key: str) -> type[BaseHTTPRequestHandle
             report["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
             with _lock:
                 _weather[ws_id] = report
+                _last_weather["received"] = time.monotonic()
             # + the sender's IP (WM_W) for Central's audit log
             km.publish(producer, km.CENTRAL_WEATHER, km.CENTRAL_REGION, ws_id,
                        km.MsgType.WEATHER, ws_id=ws_id, ip=self.client_address[0], **report)

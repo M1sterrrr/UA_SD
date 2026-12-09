@@ -1,0 +1,13 @@
+{
+  "name": "wm-front",
+  "version": "0.1.0",
+  "description": "WaterManagement public front: read-only web page over API_Central",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

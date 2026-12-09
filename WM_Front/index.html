@@ -1,0 +1,170 @@
+<!doctype html>
+<!-- Publiczna strona WaterManagement (WM_Front). Co sekundę pobiera przez /api/... -->
+<!-- (proxy w server.js -> API_Central) stan stacji, podlewania, operatorów, zdarzenia -->
+<!-- i pogodę. Tylko podgląd: żadnych przycisków (panel admina to dashboard Central). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WaterManagement</title>
+<style>
+  /* ten sam wygląd co dashboard Central: kolory jako zmienne, ciemny motyw systemu */
+  :root {
+    --bg: #f4f6f8; --card: #ffffff; --text: #1d2730; --muted: #66727d; --line: #dde3e8;
+    --green: #2e9e4f; --red: #d23b3b; --orange: #e8890c; --gray: #9aa4ad;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14191e; --card: #1e252c; --text: #e6ebef; --muted: #96a2ad; --line: #2e3740; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+         font: 15px/1.4 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: baseline;
+           margin-bottom: 12px; }
+  h1 { margin: 0; font-size: 22px; }
+  h2 { font-size: 16px; margin: 24px 0 8px; }
+  .muted { color: var(--muted); }
+
+  /* banner: a module of the system is not available */
+  .banner { background: var(--red); color: #fff; font-weight: 600; border-radius: 10px;
+            padding: 10px 14px; margin-bottom: 12px; }
+  .banner.warn { background: var(--orange); }
+  .banner:empty { display: none; }
+
+  #stations { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+              gap: 12px; }
+  .card { border-radius: 10px; padding: 12px 14px; color: #fff; min-height: 150px; }
+  .card .id { font-size: 20px; font-weight: 700; }
+  .card .state { margin: 4px 0; font-weight: 600; letter-spacing: .03em; }
+  .card .small { font-size: .8em; opacity: .9; }
+  .card .error { font-weight: bold; color: #ffe066; }
+  .AVAILABLE      { background: var(--green); }
+  .WATERING       { background: var(--green); animation: blink 1s infinite; }
+  .LEAK           { background: var(--red); }
+  .OUT_OF_SERVICE { background: var(--orange); }
+  .DISCONNECTED   { background: var(--gray); }
+  @keyframes blink { 50% { filter: brightness(1.35); } }
+
+  table { width: 100%; border-collapse: collapse; background: var(--card);
+          border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td { font-variant-numeric: tabular-nums; }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>WaterManagement</h1>
+  <span id="status" class="muted">connecting…</span>
+</header>
+<div id="banner" class="banner"></div>
+<div id="weather-banner" class="banner warn"></div>
+
+<div id="stations"></div>
+
+<h2>Irrigations in progress</h2>
+<div class="scroll"><table>
+  <thead><tr><th>Station</th><th>Request</th><th>Operator</th><th>Flow</th>
+             <th>Volume</th><th>Time</th></tr></thead>
+  <tbody id="irrigations"></tbody>
+</table></div>
+
+<h2>Operators</h2>
+<div class="scroll"><table>
+  <thead><tr><th>Operator</th><th>Name</th><th>Region</th><th>Last request</th>
+             <th>IP</th></tr></thead>
+  <tbody id="operators"></tbody>
+</table></div>
+
+<h2>Events and errors</h2>
+<div class="scroll"><table>
+  <thead><tr><th>Time</th><th>Who</th><th>IP</th><th>Action</th><th>Details</th></tr></thead>
+  <tbody id="events"></tbody>
+</table></div>
+
+<script>
+const LABELS = { AVAILABLE: "Available", WATERING: "Watering", LEAK: "Leak",
+                 OUT_OF_SERVICE: "Out of Service", DISCONNECTED: "Disconnected" };
+const WM_W_SILENT_AFTER = 15;  // s without a weather report: WM_W is probably down
+
+// Tekst z serwera trafia do HTML, więc zamieniamy znaki specjalne na encje (ochrona przed XSS).
+function esc(text) {
+  return String(text ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+}
+
+// GET /api/<path> -> JSON; rzuca wyjątek, gdy Front albo API_Central nie odpowiada.
+async function api(path) {
+  const res = await fetch("/api/" + path, { cache: "no-store" });
+  const body = await res.json();
+  if (res.status === 502) throw new Error(body.error);
+  return body;
+}
+
+// Wiersze tabeli: tablica tablic komórek -> HTML (albo jedna komórka "—", gdy pusto).
+function rows(id, cells, columns) {
+  document.getElementById(id).innerHTML = cells.length
+    ? cells.map(r => "<tr>" + r.map(c => `<td>${esc(c)}</td>`).join("") + "</tr>").join("")
+    : `<tr><td colspan="${columns}" class="muted">—</td></tr>`;
+}
+
+// Karta stacji: stan (kolor), lokalizacja, klucz (data wydania + odcisk), pogoda, błędy.
+function card(s, weather) {
+  const w = weather[s.id];
+  const live = s.state === "WATERING"
+    ? `${s.flow} L/min · ${s.volume} L · ${s.elapsed} s · ${s.operator_id}` : "";
+  const sky = s.weather_alert ? `WEATHER ALERT: ${s.weather}` : (s.weather ?? "weather: —");
+  return `<div class="card ${esc(s.state)}">
+    <div class="id">${esc(s.id)}</div>
+    <div>${esc(s.location)} · ${esc(s.region)}</div>
+    <div class="state">${esc(LABELS[s.state] ?? s.state)}</div>
+    <div>${esc(live)}</div>
+    <div class="small">${s.state === "DISCONNECTED" ? "registered, monitor not connected"
+                         : "registered and authenticated"} · key ${esc(s.key)}</div>
+    <div class="small">${esc(sky)}${w?.time ? " (checked " + esc(w.time.slice(11)) + ")" : ""}</div>
+    <div class="error">${esc(s.error)}</div>
+    <div class="error">${esc(s.weather_error)}</div>
+  </div>`;
+}
+
+// Jedno odświeżenie: wszystkie zapytania naraz; błąd = baner, ostatnie dane zostają.
+async function refresh() {
+  const banner = document.getElementById("banner");
+  try {
+    const [status, stations, irrigations, operators, events, weather] = await Promise.all(
+      ["status", "stations", "irrigations", "operators", "events", "weather"].map(api));
+    banner.textContent = status.central === "OK" ? ""
+      : `${status.central} – showing the last known state`;
+    document.getElementById("status").textContent =
+      `API_Central OK · WM_Central ${status.central === "OK" ? "OK" : "not responding"} · ` +
+      `updated ${stations.updated ?? "never"}`;
+
+    const reports = weather.data ?? {};
+    document.getElementById("stations").innerHTML =
+      (stations.data ?? []).map(s => card(s, reports)).join("");
+    rows("irrigations", (irrigations.data ?? []).map(s =>
+      [s.id, s.request_id, s.operator_id, `${s.flow} L/min`, `${s.volume} L`, `${s.elapsed} s`]), 6);
+    rows("operators", (operators.data ?? []).map(o => {
+      const r = o.last_request;
+      return [o.id, o.name, o.region,
+              r ? `${r.time} ${r.ws_id} ${r.duration} s: ${r.verdict}` : "—", r?.ip ?? "—"];
+    }), 5);
+    rows("events", (events.data ?? []).map(e => [e.time, e.who, e.ip, e.action, e.details]), 5);
+
+    // WM_W reports every 4 s: no report for a while = the weather office is down
+    // (the age comes from API_Central: the clocks of server and browser may differ)
+    const silent = weather.wm_w_age ?? Infinity;
+    document.getElementById("weather-banner").textContent = silent > WM_W_SILENT_AFTER
+      ? "WM_W (weather office) is not reporting: weather alerts are not up to date" : "";
+  } catch (e) {
+    banner.textContent = "API_Central not available – the data below may be out of date";
+    document.getElementById("status").textContent = "API_Central not available";
+  }
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
