@@ -50,6 +50,8 @@ ok do the POST /auth. body with ws_id and token, same X-Registry-Key as the rest
 
 add r = register, d = unregister, s = status but also show the registry line. if location/region werent passed as args, ask in the r flow. registry errors should just print, not kill the monitor
 
+don't let a revoked station get irrigations or block/activate commands until it authenticates again, and make the reason clear in the reply
+
 central shouldnt keep a hardcoded stations table anymore. stations register in WM_Registry, so on AUTH central has to ask the registry if the token is legit. sketch how that should work before we code it
 
 go through the whole repo and find every place that still assumes the old authentication shape or that should show/store the key. Then make those changes: Central issues/persists the key, puts it in the AUTH OK reply, monitor and engine carry it through IDENTIFY, and anywhere we log or show it use a fingerprint instead of the raw key. Don't invent extra features beyond that.
@@ -60,9 +62,17 @@ add a tooggle to fake a wrong station key, so we can demo the unintelligible-mes
 
 make a separate rest api process next to central that only follows the state central already publishes, expose the usual read endpoints plus weather write for wm_w behind an api key. same package, new entrypoint. 
 
+make the dashboard in a way that every station has a different key without showing the key itself
+
 wire weather alerts from wm_w into central: bad weather puts the station out of service for new irrigations (running one finishes), clear alert brings it back, tell the engine and show it on the dashboard. find every place that needs that.
 
 according to the next milestone add the wather office module, make it every few seconds pull stations from the api, check openweather for frost/rain, push the result back, key is already in env
+
+the professor will change a station's city during the evaluation without restarting anything. add a menu option and a file for that, so a change works from the next check
+
+when api central restarts it has no state until the next snapshot. make it start with the latest state right away
+
+if api_central or central go down the front should still show the last known state and a clear message, not an empty page or any other error. how should i handle that?
 
 add a public only front that gets seperated by admin and doesnt have any buttons, make it similar to what already exists, it should proxy to the api and not stop irrigations etc when it goes down
 
@@ -73,3 +83,5 @@ add two lab compose files for when the core is already in the cloud: one machine
 as railway is working, well be switching to that. make all the prep for railway and give steps on how to deploy everything
 
 due to the limits of free plan of railway i cannot have the front as a different block, change the docker compose files in a way that ill be turned on locally
+
+go through the r1 and r2 specs and correction guides and compare them with the repo. tell me what's done, what's missing and what could cost me points at the evaluation. don't edit anything
