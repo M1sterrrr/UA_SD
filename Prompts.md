@@ -65,3 +65,5 @@ wire weather alerts from wm_w into central: bad weather puts the station out of 
 according to the next milestone add the wather office module, make it every few seconds pull stations from the api, check openweather for frost/rain, push the result back, key is already in env
 
 add a public only front that gets seperated by admin and doesnt have any buttons, make it similar to what already exists, it should proxy to the api and not stop irrigations etc when it goes down
+
+update every single dockerfile and docker compose for the second release

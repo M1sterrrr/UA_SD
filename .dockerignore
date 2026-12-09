@@ -9,3 +9,9 @@
 playground/
 *.db
 .env
+# Release 2: secrets and local state never go into an image
+certs/*.pem
+audit.log
+wm_ws_*.json
+cities.json
+**/node_modules/

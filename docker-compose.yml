@@ -1,13 +1,29 @@
-# Cały system na jednym komputerze: Kafka, jednorazowy seed bazy, Central i dwie stacje
-# (WS2 i WS3 – każda to monitor + silnik), a operator FO uruchamiany na żądanie.
-# Kolejność startu wymuszają depends_on i healthcheck Kafki.
+# Cały system (Release 2) na jednym komputerze: Kafka, WM_Registry, Central (+ panel admina),
+# API_Central, WM_W (pogoda), Front oraz dwie stacje (WS2 i WS3 – każda to monitor + silnik);
+# operator FO uruchamiany na żądanie. Kolejność startu wymuszają depends_on i healthcheck Kafki.
 # The whole WaterManagement system on one machine.
+#   Before the first start:  ./certs/make_certs.sh        (TLS certificate for Registry + Central)
+#                            cp .env.example .env         (and fill in the secrets)
 #   Start everything:   docker compose up -d --build
 #   Only Kafka:         docker compose up -d kafka      (for running the apps with uv run)
-#   An operator:        docker compose run --rm fo
-#   Type into an app:   docker compose attach engine-ws2   (leave with Ctrl+P Ctrl+Q)
-#   Stop everything:    docker compose down
-# Containers reach each other by SERVICE NAME (kafka, central, monitor-ws2, ...).
+#   Register a station: docker compose attach monitor-ws2, then "r" (leave with Ctrl+P Ctrl+Q)
+#   An operator:        docker compose run --rm --build fo   (--build: `up` skips it)
+#   Stop / start one:   docker compose stop api-central / docker compose start api-central
+#   Stop everything:    docker compose down              (down -v also deletes all data)
+# Web pages: Front http://localhost:3000, Central admin http://localhost:8080,
+#            API_Central http://localhost:8000/status, Registry https://localhost:8443
+# Containers reach each other by SERVICE NAME (kafka, registry, central, api-central, ...).
+# Sekrety (WM_REGISTRY_KEY, WM_API_KEY, WM_OPENWEATHER_KEY) są w pliku .env (poza gitem),
+# a certyfikat TLS w ./certs – żadnego z nich nie ma w obrazach ani w tym pliku.
+
+# Wspólne ustawienia (kotwice YAML "&" i "*", żeby nie powtarzać ich w każdej usłudze):
+# sekrety z .env (brak pliku nie psuje "docker compose up -d kafka") i katalog z certyfikatem.
+x-secrets: &secrets
+  env_file:
+    - path: .env
+      required: false
+x-certs: &certs ./certs:/certs:ro
+
 services:
   # Broker Kafka (oficjalny obraz Apache, tryb KRaft – bez ZooKeepera). Port 9092 jest
   # wystawiony na hosta dla aplikacji uruchamianych przez "uv run".
@@ -43,6 +59,20 @@ services:
       timeout: 10s
       retries: 12
 
+  # WM_Registry (Release 2): HTTPS na 8443, własna baza na wolumenie registry-data.
+  registry:
+    image: wm-registry
+    build: { context: ., dockerfile: WM_Registry/Dockerfile }
+    <<: *secrets
+    environment:
+      WM_TLS_CERT: /certs/cert.pem
+      WM_TLS_KEY: /certs/key.pem
+    ports:
+      - "8443:8443"   # stations, curl and Postman on the host
+    volumes:
+      - *certs
+      - registry-data:/data
+
   # Usługa jednorazowa: uruchamia wm_central.seed na wolumenie wm-data i się kończy.
   # Central startuje dopiero, gdy seed zakończy się sukcesem.
   # Runs once, fills the database, exits. Safe to repeat: existing rows are skipped.
@@ -53,37 +83,96 @@ services:
     volumes:
       - wm-data:/data
 
-  # Central: gniazdo 5500 dla monitorów, dashboard http://localhost:8080. stdin_open + tty
+  # Central: gniazdo 5500 dla monitorów (TLS), panel admina http://localhost:8080. Każdą
+  # stację sprawdza w WM_Registry (HTTPS, ufa certyfikatowi z ./certs). stdin_open + tty
   # pozwalają pisać komendy admina po "docker compose attach central".
   central:
     image: wm-central
     build: { context: ., dockerfile: WM_Central/Dockerfile }
     command: ["5500", "kafka:19092"]
+    <<: *secrets
+    environment:
+      WM_REGISTRY_URL: https://registry:8443
+      WM_TLS_CA: /certs/cert.pem
+      WM_TLS_CERT: /certs/cert.pem
+      WM_TLS_KEY: /certs/key.pem
     ports:
-      - "8080:8080"   # web dashboard
+      - "8080:8080"   # admin dashboard
       - "5500:5500"   # socket server, so a monitor started with uv run can join too
     volumes:
-      - wm-data:/data
+      - *certs
+      - wm-data:/data  # SQLite + audit.log
     stdin_open: true  # keep the admin console usable via `docker compose attach central`
     tty: true
     depends_on:
       kafka: { condition: service_healthy }
       seed: { condition: service_completed_successfully }
+      registry: { condition: service_started }
 
-  # Stacja = para kontenerów: monitor (łączy się z central:5500, nasłuchuje na 6001)
-  # i silnik (łączy się z monitor-ws2:6001 i z Kafką kafka:19092).
+  # API_Central (Release 2): ten sam obraz co Central, inna komenda. Bez bazy – stan bierze
+  # z Kafki (wm.central.state), więc nie potrzebuje wolumenu.
+  api-central:
+    image: wm-central
+    build: { context: ., dockerfile: WM_Central/Dockerfile }
+    entrypoint: ["API_Central"]
+    command: ["8000", "kafka:19092"]
+    <<: *secrets
+    ports:
+      - "8000:8000"
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  # WM_W (Release 2): pogoda z OpenWeather co 4 s -> API_Central. Menu (zmiana miasta):
+  # docker compose attach weather. Plik miast na wolumenie weather-data.
+  weather:
+    image: wm-w
+    build: { context: ., dockerfile: WM_W/Dockerfile }
+    command: ["http://api-central:8000"]
+    <<: *secrets
+    volumes:
+      - weather-data:/data
+    stdin_open: true
+    tty: true
+    depends_on:
+      api-central: { condition: service_started }
+
+  # Front (Release 2): publiczna strona http://localhost:3000, dane tylko z API_Central.
+  front:
+    image: wm-front
+    build: { context: ., dockerfile: WM_Front/Dockerfile }
+    environment:
+      API_CENTRAL_URL: http://api-central:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      api-central: { condition: service_started }
+
+  # Stacja = para kontenerów: monitor (łączy się z central:5500 przez TLS, nasłuchuje na 6001,
+  # rejestruje się w registry:8443 – menu "r") i silnik (łączy się z monitor-ws2:6001 i z Kafką).
+  # Token monitora i zapisane podlewanie silnika leżą na wolumenie station-data (/state),
+  # więc przetrwają restart kontenera (np. silnik po awarii wznawia podlewanie).
   # ---- Station WS2: a monitor + its engine
   monitor-ws2:
     image: wm-ws-m
     build: { context: ., dockerfile: WM_WS/WM_WS_M/Dockerfile }
-    command: ["6001", "central:5500", "WS2"]
-    stdin_open: true  # the monitor menu (s = status) via `docker compose attach monitor-ws2`
+    command: ["6001", "central:5500", "WS2", "--location", "Alicante", "--region", "NORTE"]
+    <<: *secrets
+    environment: &monitor-env
+      WM_REGISTRY_URL: https://registry:8443
+      WM_TLS_CA: /certs/cert.pem
+    volumes: &station-volumes
+      - *certs
+      - station-data:/state
+    stdin_open: true  # the monitor menu (r, s, a, ...) via `docker compose attach monitor-ws2`
     tty: true
+    depends_on:
+      central: { condition: service_started }
   engine-ws2:
     image: wm-ws-e
     build: { context: ., dockerfile: WM_WS/WM_WS_E/Dockerfile }
     command: ["kafka:19092", "monitor-ws2:6001"]
-    stdin_open: true  # the engine menu (w / s / f) via `docker compose attach engine-ws2`
+    volumes: *station-volumes
+    stdin_open: true  # the engine menu (w / s / f / k) via `docker compose attach engine-ws2`
     tty: true
     depends_on:
       kafka: { condition: service_healthy }
@@ -93,21 +182,27 @@ services:
   monitor-ws3:
     image: wm-ws-m
     build: { context: ., dockerfile: WM_WS/WM_WS_M/Dockerfile }
-    command: ["6001", "central:5500", "WS3"]
-    stdin_open: true  # the monitor menu (s = status) via `docker compose attach monitor-ws3`
+    command: ["6001", "central:5500", "WS3", "--location", "Sevilla", "--region", "SUR"]
+    <<: *secrets
+    environment: *monitor-env
+    volumes: *station-volumes
+    stdin_open: true
     tty: true
+    depends_on:
+      central: { condition: service_started }
   engine-ws3:
     image: wm-ws-e
     build: { context: ., dockerfile: WM_WS/WM_WS_E/Dockerfile }
     command: ["kafka:19092", "monitor-ws3:6001"]
+    volumes: *station-volumes
     stdin_open: true
     tty: true
     depends_on:
       kafka: { condition: service_healthy }
 
   # FO jest interaktywny, więc ma profil "tools" i NIE startuje z "up";
-  # uruchamia się go ręcznie: docker compose run --rm fo
-  # ---- Operator: interactive, so it is not started by `up`. Use: docker compose run --rm fo
+  # uruchamia się go ręcznie: docker compose run --rm --build fo (z --build, bo "up --build" pomija usługi z profilem)
+  # ---- Operator: interactive, so it is not started by `up`. Use: docker compose run --rm --build fo
   fo:
     image: wm-fo
     build: { context: ., dockerfile: WM_FO/Dockerfile }
@@ -116,7 +211,9 @@ services:
     depends_on:
       kafka: { condition: service_healthy }
 
-# Nazwany wolumen z plikiem bazy SQLite Central; "docker compose down -v" go kasuje
-# (następny start = świeża baza z seeda).
+# Nazwane wolumeny – przetrwają "docker compose down", kasuje je "docker compose down -v".
 volumes:
-  wm-data:  # Central's SQLite file; survives `docker compose down` (not `down -v`)
+  wm-data:        # Central's SQLite file + audit.log
+  registry-data:  # WM_Registry's SQLite file (registered stations, token hashes)
+  station-data:   # monitors' tokens and engines' saved irrigations
+  weather-data:   # WM_W's cities.json

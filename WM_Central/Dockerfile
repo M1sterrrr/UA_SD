@@ -1,6 +1,7 @@
 # Przepis na obraz Dockera dla WM_Central (budowany z katalogu głównego repo, bo potrzebuje
 # też WM_COMMON i uv.lock). Ten sam obraz buduje GitHub Actions (deploy.yml), wysyła na
-# Docker Hub, a stamtąd pobiera go AWS ECS.
+# Docker Hub, a stamtąd pobiera go AWS ECS. Release 2: z tego samego obrazu startuje też
+# API_Central – wystarczy inny ENTRYPOINT (w compose: entrypoint: ["API_Central"]).
 # Build from the repo root:  docker build -f WM_Central/Dockerfile -t wm-central .
 FROM python:3.12-slim
 # python:3.12-slim = mały Linux z Pythonem; program uv kopiujemy z jego oficjalnego obrazu.
@@ -20,7 +21,7 @@ RUN uv sync --frozen --no-dev --package wm-central && mkdir -p /data
 
 # The database lives in a volume, so it survives when the container is replaced
 VOLUME /data
-EXPOSE 5500 8080
+EXPOSE 5500 8080 8000
 # `docker stop` sends Ctrl+C, so our KeyboardInterrupt handler runs
 STOPSIGNAL SIGINT
 # Kontener uruchamia komendę WM_Central. Argumenty (np. "5500 kafka:19092") dopisuje
