@@ -69,3 +69,5 @@ add a public only front that gets seperated by admin and doesnt have any buttons
 update every single dockerfile and docker compose for the second release
 
 add two lab compose files for when the core is already in the cloud: one machine runs fo + weather, the other runs stations.
+
+as railway is working, well be switching to that. make all the prep for railway and give steps on how to deploy everything

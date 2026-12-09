@@ -25,7 +25,7 @@ from wm_common.cli import host_port
 # daemon=True: wątki w tle kończą się razem z programem.
 def run() -> None:
     parser = argparse.ArgumentParser(prog="WM_Central")
-    # Both may also come from the environment: AWS ECS starts the container with
+    # Both may also come from the environment: Railway starts the container with
     # environment variables, not with command-line arguments
     parser.add_argument(
         "port", type=int, nargs="?", default=os.environ.get("WM_SOCKET_PORT", "5500"),

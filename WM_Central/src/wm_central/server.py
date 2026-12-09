@@ -10,7 +10,6 @@
 # kluczem stacji (send/recv z `key`): kto nie ma klucza tej stacji, nie podszyje się pod
 # jej monitor nawet z działającym połączeniem TLS.
 """CENTRAL's socket server: one thread per connected WM_WS_M."""
-import os
 import socket
 import ssl
 import threading
@@ -23,6 +22,7 @@ from wm_central.stations import StationTable
 from wm_common import kafka_msgs as km
 from wm_common.crypto import Unintelligible, fingerprint
 from wm_common.messages import KEYS_REVOKED, Message, OpCode, recv, send
+from wm_common.net import listen_socket, pem_file, unmap
 from wm_common.states import WSState
 
 AUTH_TIMEOUT = 10.0  # a monitor must authenticate within this many seconds
@@ -175,32 +175,31 @@ def handle_monitor(
 
 
 # Kontekst TLS serwera: certyfikat i klucz prywatny z WM_TLS_CERT / WM_TLS_KEY
-# (te same pliki co Registry). Bez nich Central nie startuje: na gnieździe 5500 nikt
-# poza nami nie zrobi TLS (na Railway proxy TCP przekazuje surowe bajty).
+# (te same pliki co Registry) albo – na Railway, gdzie nie ma plików – ich treść PEM
+# w WM_TLS_CERT_PEM / WM_TLS_KEY_PEM (net.pem_file). Bez nich Central nie startuje: na
+# gnieździe 5500 nikt poza nami nie zrobi TLS (na Railway proxy TCP przekazuje surowe bajty).
 def tls_context() -> ssl.SSLContext:
-    cert, key = os.environ.get("WM_TLS_CERT"), os.environ.get("WM_TLS_KEY")
+    cert, key = pem_file("WM_TLS_CERT"), pem_file("WM_TLS_KEY")
     if not cert or not key:
-        raise SystemExit("[WM_Central] set WM_TLS_CERT and WM_TLS_KEY (certs/make_certs.sh): "
-                         "the monitors' socket is TLS-only")
+        raise SystemExit("[WM_Central] set WM_TLS_CERT and WM_TLS_KEY (or WM_TLS_CERT_PEM and "
+                         "WM_TLS_KEY_PEM; certs/make_certs.sh): the monitors' socket is TLS-only")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)  # TLS 1.2+ only, safe defaults
     context.load_cert_chain(cert, key)
     return context
 
 
-# Główna pętla Central (wątek główny): nasłuchuje na porcie (domyślnie 5500) i dla
-# każdego nowego monitora startuje wątek handle_monitor (tam dopiero TLS). SO_REUSEADDR
-# pozwala od razu ponownie zająć port po restarcie programu.
+# Główna pętla Central (wątek główny): nasłuchuje na porcie (domyślnie 5500, IPv4 i IPv6 –
+# net.listen_socket) i dla każdego nowego monitora startuje wątek handle_monitor (tam
+# dopiero TLS). SO_REUSEADDR pozwala od razu ponownie zająć port po restarcie programu.
 def serve(port: int, table: StationTable, producer: Producer) -> None:
     """Accept monitors forever, each one in a new thread."""
     tls = tls_context()
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("0.0.0.0", port))
-    server.listen()
+    server = listen_socket(port)
     print(f"[WM_Central] waiting for monitors on port {port} (TLS)")
 
     while True:
         conn, addr = server.accept()
+        addr = (unmap(addr[0]), addr[1])  # "::ffff:1.2.3.4" -> "1.2.3.4"
         threading.Thread(
             target=handle_monitor, args=(conn, addr, table, producer, tls), daemon=True
         ).start()

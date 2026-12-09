@@ -27,12 +27,13 @@ import json
 import os
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from confluent_kafka import KafkaException, Producer
 
 from wm_common import kafka_msgs as km
 from wm_common.cli import host_port
+from wm_common.net import DualStackHTTPServer
 
 RETRY_DELAY = 3.0  # seconds between attempts to reach Kafka
 STALE_AFTER = 5.0  # a snapshot older than this: Central is not responding
@@ -219,7 +220,8 @@ def run() -> None:
 
     threading.Thread(target=follow_state, args=(args.broker,), daemon=True).start()
     producer = km.make_producer(args.broker)
-    httpd = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(producer, api_key))
+    # IPv4 + IPv6: on Railway the Front reaches us over the private network
+    httpd = DualStackHTTPServer(("::", args.port), make_handler(producer, api_key))
     print(f"[API_Central] listening on http://localhost:{args.port}")
     httpd.serve_forever()
 

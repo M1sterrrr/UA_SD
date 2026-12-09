@@ -23,8 +23,9 @@ import re
 import secrets
 import ssl
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
+from wm_common.net import DualStackHTTPServer
 from wm_common.regions import REGIONS
 from wm_registry import db
 
@@ -207,7 +208,7 @@ def make_handler(api_key: str) -> type[BaseHTTPRequestHandler]:
 # do_handshake_on_connect=False: uzgadnianie TLS nie dzieje się w accept() (wątek główny
 # – jeden powolny klient zablokowałby wszystkich), tylko przy pierwszym odczycie,
 # już w wątku tego żądania. Klient bez TLS (zwykłe http://) dostaje błąd uzgadniania.
-def use_tls(httpd: ThreadingHTTPServer, cert: str, key: str) -> None:
+def use_tls(httpd: DualStackHTTPServer, cert: str, key: str) -> None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)  # TLS 1.2+ only, safe defaults
     context.load_cert_chain(cert, key)
     httpd.socket = context.wrap_socket(httpd.socket, server_side=True,
@@ -230,7 +231,8 @@ def run() -> None:
         parser.error("set WM_REGISTRY_KEY: the secret clients send in X-Registry-Key")
 
     db.connect().close()  # create the database file and table now, not on the 1st request
-    httpd = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(api_key))
+    # IPv4 + IPv6: on Railway Central reaches us over the private network
+    httpd = DualStackHTTPServer(("::", args.port), make_handler(api_key))
     # a client that fails the TLS handshake: one line instead of a whole traceback
     httpd.handle_error = lambda request, client_address: print(
         f"[WM_Registry] {client_address[0]}: connection failed (not HTTPS / untrusted certificate?)")

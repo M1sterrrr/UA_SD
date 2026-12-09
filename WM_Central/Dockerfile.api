@@ -1,0 +1,19 @@
+# Obraz API_Central (Release 2) – ten sam pakiet wm-central co WM_Central, tylko inny
+# ENTRYPOINT. W docker compose wystarcza obraz wm-central z "entrypoint:", ale Railway
+# wybiera dla usługi tylko Dockerfile (RAILWAY_DOCKERFILE_PATH), więc ma własny plik.
+# API_Central nie ma bazy: stan bierze z Kafki, dlatego bez wolumenu.
+# Build from the repo root:  docker build -f WM_Central/Dockerfile.api -t wm-api-central .
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /bin/uv
+
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:$PATH"
+
+COPY . .
+RUN uv sync --frozen --no-dev --package wm-central
+
+EXPOSE 8000
+STOPSIGNAL SIGINT
+# port: $PORT (Railway) or 8000; Kafka: $WM_KAFKA; write key: $WM_API_KEY
+ENTRYPOINT ["API_Central"]
