@@ -12,18 +12,18 @@ import hashlib
 import hmac
 import json
 import os
-import ssl
 import time
 import urllib.error
 import urllib.request
 
 from wm_central import db
+from wm_common.crypto import tls_context
 
 REGISTRY_URL = os.environ.get("WM_REGISTRY_URL", "https://localhost:8443").rstrip("/")
 REGISTRY_KEY = os.environ.get("WM_REGISTRY_KEY", "")
 REGISTRY_TIMEOUT = 3.0  # must be shorter than the monitor's wait for our AUTH answer (5 s)
-# cafile=None -> the system's trusted authorities (Railway's real HTTPS certificate)
-CONTEXT = ssl.create_default_context(cafile=os.environ.get("WM_TLS_CA"))
+# the system's trusted authorities (Railway's real HTTPS certificate) + our own cert.pem
+CONTEXT = tls_context(os.environ.get("WM_TLS_CA"))
 
 
 # Odmowa uwierzytelnienia; tekst (np. "token expired") Central odsyła monitorowi w KO.

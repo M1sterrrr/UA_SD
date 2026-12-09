@@ -1,0 +1,52 @@
+# Laboratorium, komputer 2: stacje (para monitor + silnik). Central, Registry i Kafka działają
+# w chmurze (Railway) – adresy są w .env. JEDEN projekt compose = JEDNA stacja; kolejne stacje
+# to kolejne projekty (-p) z innym WS_ID – każdy ma własną sieć i własny wolumen ze stanem.
+# Lab machine 2: one watering station per compose project.
+#   Before:        cp .env.example .env   (Railway addresses, WM_REGISTRY_KEY)
+#                  copy certs/cert.pem from the cloud setup into ./certs (public: Central's
+#                  socket certificate; never key.pem)
+#   Station WS2:   WS_ID=WS2 WS_LOCATION=Alicante WS_REGION=NORTE \
+#                      docker compose -f docker-compose.lab2.yml -p ws2 up -d --build
+#   Station WS5:   WS_ID=WS5 WS_LOCATION=Madrid WS_REGION=CENTRO \
+#                      docker compose -f docker-compose.lab2.yml -p ws5 up -d
+#   Register it:   docker compose -p ws2 attach monitor   ("r", leave with Ctrl+P Ctrl+Q)
+#   Engine menu:   docker compose -p ws2 attach engine   (w, s, f, k)
+#   Crash test:    docker compose -p ws2 restart engine  (it resumes a running irrigation)
+#   Stop it:       docker compose -p ws2 down            (down -v also forgets token + state)
+x-secrets: &secrets
+  env_file:
+    - path: .env
+      required: false
+
+services:
+  # Monitor: rejestracja w Registry (HTTPS na domenie Railway – zaufany urząd), AUTH w Central
+  # przez TCP Proxy (TLS, nasz cert.pem – WM_TLS_CA). Silnik łączy się z nim po nazwie "monitor".
+  monitor:
+    image: wm-ws-m
+    build: { context: ., dockerfile: WM_WS/WM_WS_M/Dockerfile }
+    command: ["6001", "${WM_CENTRAL:?set WM_CENTRAL in .env}", "${WS_ID:?set WS_ID}",
+              "--location", "${WS_LOCATION:?set WS_LOCATION}", "--region", "${WS_REGION:?set WS_REGION}"]
+    <<: *secrets
+    environment:
+      WM_TLS_CA: /certs/cert.pem
+    volumes:
+      - ./certs:/certs:ro
+      - station-data:/state   # the station's token
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+
+  # Silnik: Kafka w chmurze (WM_KAFKA, TCP Proxy Railway) + monitor z tego projektu.
+  engine:
+    image: wm-ws-e
+    build: { context: ., dockerfile: WM_WS/WM_WS_E/Dockerfile }
+    command: ["${WM_KAFKA:?set WM_KAFKA in .env}", "monitor:6001"]
+    <<: *secrets
+    volumes:
+      - station-data:/state   # a running irrigation, resumed after a crash
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+
+volumes:
+  station-data:

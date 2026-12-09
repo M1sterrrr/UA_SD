@@ -1,0 +1,44 @@
+# Laboratorium, komputer 1: operatorzy (WM_FO) i biuro pogody (WM_W). Reszta systemu
+# (Kafka, Central, API_Central, Registry, Front) działa w chmurze (Railway) – adresy są w .env.
+# Lab machine 1: operators and the weather office, talking to the cloud.
+#   Before:          cp .env.example .env    (fill in the Railway addresses and the keys)
+#   Weather office:  docker compose -f docker-compose.lab1.yml up -d --build weather
+#                    docker compose -f docker-compose.lab1.yml attach weather   (menu "c", "l";
+#                    leave with Ctrl+P Ctrl+Q)
+#   An operator:     docker compose -f docker-compose.lab1.yml run --rm --build fo
+#   More operators:  WM_OPERATOR=OP2 WM_OPERATOR_REGION=CENTRO \
+#                        docker compose -f docker-compose.lab1.yml run --rm fo
+#                    (each in its own terminal; one FO per operator ID)
+#   From a file:     docker compose -f docker-compose.lab1.yml run --rm -v ./requests.txt:/r.txt fo \
+#                        "$WM_KAFKA" OP1 NORTE /r.txt
+# ${X:?...} = compose stops with that message when X is missing from .env.
+x-secrets: &secrets
+  env_file:
+    - path: .env
+      required: false
+
+services:
+  # WM_W: co 4 s pogoda z OpenWeather -> API_Central w chmurze (WM_API_CENTRAL).
+  weather:
+    image: wm-w
+    build: { context: ., dockerfile: WM_W/Dockerfile }
+    command: ["${WM_API_CENTRAL:?set WM_API_CENTRAL in .env}"]
+    <<: *secrets
+    volumes:
+      - weather-data:/data   # cities.json survives restarts
+    stdin_open: true
+    tty: true
+    restart: unless-stopped  # a crash or a reboot of the lab machine: it comes back by itself
+
+  # WM_FO: interaktywny, więc tylko przez "run" (profil tools). Operator i region z .env
+  # albo z linii poleceń (WM_OPERATOR=OP2 ...). WM_PUBLIC_IP = adres tego komputera dla audytu.
+  fo:
+    image: wm-fo
+    build: { context: ., dockerfile: WM_FO/Dockerfile }
+    command: ["${WM_KAFKA:?set WM_KAFKA in .env}", "${WM_OPERATOR:-OP1}",
+              "${WM_OPERATOR_REGION:-NORTE}"]
+    <<: *secrets
+    profiles: [tools]
+
+volumes:
+  weather-data:

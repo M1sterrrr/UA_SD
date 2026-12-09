@@ -15,12 +15,11 @@
 import argparse
 import os
 import socket
-import ssl
 import threading
 import time
 
 from wm_common.cli import host_port, my_ip
-from wm_common.crypto import Unintelligible, fingerprint
+from wm_common.crypto import Unintelligible, fingerprint, tls_context
 from wm_common.messages import (
     CENTRAL_DOWN,
     CENTRAL_UP,
@@ -64,7 +63,7 @@ class CentralLink:
         self.registry = registry
         # TLS (Release 2): sprawdza certyfikat Central i to, że jest wystawiony na nazwę,
         # pod którą się łączymy (np. localhost, central) – inaczej połączenie się nie uda
-        self.tls = ssl.create_default_context(cafile=ca)
+        self.tls = tls_context(ca)
         self.sock: socket.socket | None = None
         self.location = ""
         self.region = ""

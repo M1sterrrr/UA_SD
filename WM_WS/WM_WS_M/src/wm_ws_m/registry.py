@@ -8,10 +8,11 @@
 """The monitor's client of WM_Registry: register, unregister, status; keeps the token."""
 import json
 import os
-import ssl
 import threading
 import urllib.error
 import urllib.request
+
+from wm_common.crypto import tls_context
 
 REGISTRY_TIMEOUT = 5.0  # seconds to wait for WM_Registry
 STATE_DIR = os.environ.get("WM_STATE_DIR", ".")  # where the token file is kept
@@ -26,12 +27,12 @@ class RegistryClient:
     """Talks to WM_Registry over HTTPS and keeps this station's token in a file."""
 
     # url = np. https://localhost:8443, api_key = wartość nagłówka X-Registry-Key,
-    # ca = plik certyfikatu, któremu ufamy (None = zaufane urzędy systemu).
+    # ca = dodatkowy plik certyfikatu, któremu ufamy (oprócz zaufanych urzędów systemu).
     def __init__(self, url: str, api_key: str, ca: str | None, ws_id: str) -> None:
         self.url = url.rstrip("/")
         self.api_key = api_key
         self.ws_id = ws_id
-        self.context = ssl.create_default_context(cafile=ca)  # checks cert + host name
+        self.context = tls_context(ca)  # checks cert + host name
         self.path = os.path.join(STATE_DIR, f"wm_ws_m_{ws_id}.json")
         self.saved: dict | None = None        # contents of the token file
         self.registered = threading.Event()   # set while we have a token

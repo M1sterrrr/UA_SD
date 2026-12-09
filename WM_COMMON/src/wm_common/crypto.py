@@ -8,8 +8,22 @@
 """Symmetric encryption of the Central <-> station channel (Fernet)."""
 
 import hashlib
+import ssl
 
 from cryptography.fernet import Fernet, InvalidToken
+
+
+# Kontekst TLS klienta (Release 2): sprawdza certyfikat serwera i nazwę hosta. Ufa
+# urzędom certyfikacji systemu (prawdziwy HTTPS, np. domena Railway z Registry) ORAZ –
+# gdy podano `ca` – naszemu certyfikatowi self-signed (certs/cert.pem: gniazdo Central,
+# Registry w Dockerze). Samo ssl.create_default_context(cafile=ca) ufałoby TYLKO plikowi
+# `ca`, więc monitor w laboratorium nie mógłby rozmawiać jednocześnie z Registry na
+# Railway i z Central przez TCP Proxy. Używają go monitor (Registry + Central) i Central.
+def tls_context(ca: str | None = None) -> ssl.SSLContext:
+    context = ssl.create_default_context()  # the system's trusted authorities
+    if ca:
+        context.load_verify_locations(ca)   # + our own self-signed certificate
+    return context
 
 
 # Nasz własny wyjątek: reszta programu nie musi znać biblioteki cryptography,

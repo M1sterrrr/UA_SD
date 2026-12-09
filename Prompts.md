@@ -67,3 +67,5 @@ according to the next milestone add the wather office module, make it every few 
 add a public only front that gets seperated by admin and doesnt have any buttons, make it similar to what already exists, it should proxy to the api and not stop irrigations etc when it goes down
 
 update every single dockerfile and docker compose for the second release
+
+add two lab compose files for when the core is already in the cloud: one machine runs fo + weather, the other runs stations.
