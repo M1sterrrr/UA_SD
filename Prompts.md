@@ -71,3 +71,5 @@ update every single dockerfile and docker compose for the second release
 add two lab compose files for when the core is already in the cloud: one machine runs fo + weather, the other runs stations.
 
 as railway is working, well be switching to that. make all the prep for railway and give steps on how to deploy everything
+
+due to the limits of free plan of railway i cannot have the front as a different block, change the docker compose files in a way that ill be turned on locally

@@ -1,5 +1,6 @@
 # Laboratorium, komputer 1: operatorzy (WM_FO) i biuro pogody (WM_W). Reszta systemu
-# (Kafka, Central, API_Central, Registry, Front) działa w chmurze (Railway) – adresy są w .env.
+# (Kafka, Central, API_Central, Registry) działa w chmurze (Railway) – adresy są w .env;
+# Front działa na laptopie (docker-compose.front.yml).
 # Lab machine 1: operators and the weather office, talking to the cloud.
 #   Before:          cp .env.example .env    (fill in the Railway addresses and the keys)
 #   Weather office:  docker compose -f docker-compose.lab1.yml up -d --build weather

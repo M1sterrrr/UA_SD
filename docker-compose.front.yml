@@ -1,0 +1,19 @@
+# Laptop: sam Front (WM_Front). Kafka, Central, API_Central i Registry działają w chmurze
+# (Railway); Front nie zmieścił się w darmowym planie, więc działa tutaj i pobiera WSZYSTKIE
+# dane z publicznego adresu API_Central w chmurze (WM_API_CENTRAL z .env, HTTPS).
+# Laptop: the public web page, reading everything from API_Central in the cloud.
+#   Before:   cp .env.example .env   (WM_API_CENTRAL = Railway domain of api-central)
+#   Start:    docker compose -f docker-compose.front.yml up -d --build
+#   Open:     http://localhost:3000  (other people in the same network: http://<laptop-IP>:3000)
+#   Logs:     docker compose -f docker-compose.front.yml logs -f front
+#   Stop:     docker compose -f docker-compose.front.yml down
+name: wm-front   # its own compose project, apart from docker-compose.yml
+services:
+  front:
+    image: wm-front
+    build: { context: ., dockerfile: WM_Front/Dockerfile }
+    environment:
+      API_CENTRAL_URL: ${WM_API_CENTRAL:?set WM_API_CENTRAL in .env}
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
