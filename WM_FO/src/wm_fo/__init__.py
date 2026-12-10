@@ -287,6 +287,8 @@ def run_file(path: str, producer: Producer, inbox: Inbox, operator_id: str,
 
 # Czyta jedną linię z klawiatury; zamknięte wejście (Ctrl+D, brak terminala) = "".
 def read_line() -> str:
+    print("[WM_FO] menu: <ws_id> <seconds> = request irrigation (e.g. WS2 30), "
+          "list = stations of my region, empty line = quit")
     try:
         return input("[WM_FO] > ").strip()
     except EOFError:
@@ -296,7 +298,6 @@ def read_line() -> str:
 # Tryb interaktywny: "WS2 30" = prośba, "list" = lista stacji, pusta linia = koniec.
 def run_interactive(producer: Producer, inbox: Inbox, operator_id: str,
                     region: str) -> None:
-    print("[WM_FO] type: <ws_id> <seconds> (e.g. WS2 30), list, or an empty line to quit")
     while line := read_line():
         if line == "list":
             show_stations(inbox, region)

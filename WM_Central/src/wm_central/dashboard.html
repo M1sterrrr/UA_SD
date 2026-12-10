@@ -46,8 +46,10 @@
   /* always reserve these two lines, so a card that starts watering doesn't grow
      and push the buttons away from under the mouse */
   .card .live, .card .op { font-variant-numeric: tabular-nums; min-height: 1.4em; }
-  .card .buttons { margin-top: auto; padding-top: 8px; display: flex; gap: 6px; }
-  .card button { flex: 1; color: #fff; background: rgba(255,255,255,.18);
+  /* przyciski w siatce 2x2: cztery w jednym rzędzie nie mieszczą się w wąskiej karcie */
+  .card .buttons { margin-top: auto; padding-top: 8px; display: grid;
+                   grid-template-columns: 1fr 1fr; gap: 6px; }
+  .card button { min-width: 0; color: #fff; background: rgba(255,255,255,.18);
                  border: 1px solid rgba(255,255,255,.5); }
   button { padding: 5px 8px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 13px; }
 

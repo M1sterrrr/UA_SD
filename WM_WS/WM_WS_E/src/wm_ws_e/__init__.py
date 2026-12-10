@@ -117,10 +117,10 @@ def toggle_wrong_key(producer: Producer, me: EngineState) -> None:
 # k = toggle_wrong_key.
 def keyboard_loop(me: EngineState, producer: Producer) -> None:
     """Runs in its own thread: the station's local menu."""
-    print(MENU)
     while True:
+        print(MENU)  # before every command: the options are always in sight
         try:
-            words = input().split()
+            words = input("[WM_WS_E] > ").split()
         except EOFError:  # stdin closed (Ctrl+D): no more keyboard input
             return
         choice = words[0].lower() if words else ""
@@ -138,8 +138,8 @@ def keyboard_loop(me: EngineState, producer: Producer) -> None:
             me.stop_watering.set()  # the watering thread notices within a second
         elif choice == "k":
             toggle_wrong_key(producer, me)
-        else:
-            print(MENU)
+        elif choice:
+            print(f"[WM_WS_E] unknown command: {choice}")
 
 
 # Plik z trwającym podlewaniem tej stacji, np. ./wm_ws_e_WS2.json.

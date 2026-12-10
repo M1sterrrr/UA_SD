@@ -137,10 +137,10 @@ def run_command(line: str, table: StationTable, producer: Producer,
 def console(table: StationTable, producer: Producer) -> None:
     """Runs in its own thread: admin commands typed into Central's terminal.
     (On Railway there is no terminal: stdin is closed and this thread just ends.)"""
-    print(f"[WM_Central] admin {HELP}")
     while True:
+        print(f"[WM_Central] admin {HELP}")  # before every command
         try:
-            line = input()
+            line = input("[WM_Central] > ")
         except EOFError:
             return
         for result in run_command(line, table, producer):

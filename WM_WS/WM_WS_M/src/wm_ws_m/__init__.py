@@ -287,10 +287,10 @@ def register(registry: RegistryClient, location: str | None, region: str | None)
 def keyboard_loop(central: CentralLink, slot: EngineSlot, registry: RegistryClient,
                   location: str | None, region: str | None) -> None:
     """Runs in its own thread: the monitor's local menu."""
-    print(MENU)
     while True:
+        print(MENU)  # before every command: the options are always in sight
         try:
-            choice = input().strip().lower()
+            choice = input("[WM_WS_M] > ").strip().lower()
             if choice == "r":
                 register(registry, location, region)
             elif choice == "a":
@@ -304,8 +304,8 @@ def keyboard_loop(central: CentralLink, slot: EngineSlot, registry: RegistryClie
                       f"{'connected' if central.connected.is_set() else 'NOT reachable'}, "
                       f"engine {slot.addr or 'not connected'}, health {health}")
                 print(f"[WM_WS_M] {registry.status()}")
-            else:
-                print(MENU)
+            elif choice:
+                print(f"[WM_WS_M] unknown command: {choice}")
         except RegistryError as e:
             print(f"[WM_WS_M] {e}")
         except EOFError:

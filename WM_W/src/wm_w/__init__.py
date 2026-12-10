@@ -182,8 +182,8 @@ def weather_loop(office: Office) -> None:
 # Menu w wątku głównym: zmiana miasta bez restartu (zapis do cities.json, działa
 # w następnym cyklu) i lista ostatnich raportów.
 def menu(office: Office) -> None:
-    print(MENU)
     while True:
+        print(MENU)  # before every command: the options are always in sight
         try:
             parts = input("[WM_W] > ").split(maxsplit=2)
         except EOFError:  # no keyboard (e.g. in Docker without -it): just keep working
@@ -204,7 +204,7 @@ def menu(office: Office) -> None:
             print(f"[WM_W] {parts[1]}: city {city or 'from its registration'} "
                   f"(from the next check)")
         else:
-            print(MENU)
+            print(f"[WM_W] unknown command: {' '.join(parts)}")
 
 
 # Start: adres API_Central (argument albo $WM_API_CENTRAL), klucze z env / .env.

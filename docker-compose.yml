@@ -1,5 +1,6 @@
 # Cały system (Release 2) na jednym komputerze: Kafka, WM_Registry, Central (+ panel admina),
-# API_Central, WM_W (pogoda), Front oraz dwie stacje (WS2 i WS3 – każda to monitor + silnik);
+# API_Central, WM_W (pogoda), Front oraz trzy stacje (WS2, WS3, WS4 w mroźnym Ułan Bator –
+# każda to monitor + silnik);
 # operator FO uruchamiany na żądanie. Kolejność startu wymuszają depends_on i healthcheck Kafki.
 # The whole WaterManagement system on one machine.
 #   Before the first start:  ./certs/make_certs.sh        (TLS certificate for Registry + Central)
@@ -194,6 +195,29 @@ services:
     image: wm-ws-e
     build: { context: ., dockerfile: WM_WS/WM_WS_E/Dockerfile }
     command: ["kafka:19092", "monitor-ws3:6001"]
+    volumes: *station-volumes
+    stdin_open: true
+    tty: true
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  # Trzecia stacja w Ułan Bator (zimą zawsze mróz): pokazuje alert pogodowy WM_W bez
+  # zmieniania miasta ręcznie. ---- Station WS4: a city that is surely below 0 °C
+  monitor-ws4:
+    image: wm-ws-m
+    build: { context: ., dockerfile: WM_WS/WM_WS_M/Dockerfile }
+    command: ["6001", "central:5500", "WS4", "--location", "Ulaanbaatar", "--region", "CENTRO"]
+    <<: *secrets
+    environment: *monitor-env
+    volumes: *station-volumes
+    stdin_open: true
+    tty: true
+    depends_on:
+      central: { condition: service_started }
+  engine-ws4:
+    image: wm-ws-e
+    build: { context: ., dockerfile: WM_WS/WM_WS_E/Dockerfile }
+    command: ["kafka:19092", "monitor-ws4:6001"]
     volumes: *station-volumes
     stdin_open: true
     tty: true

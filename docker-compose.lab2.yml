@@ -9,6 +9,9 @@
 #                      docker compose -f docker-compose.lab2.yml -p ws2 up -d --build
 #   Station WS5:   WS_ID=WS5 WS_LOCATION=Madrid WS_REGION=CENTRO \
 #                      docker compose -f docker-compose.lab2.yml -p ws5 up -d
+#   Cold station:  WS_ID=WS4 WS_LOCATION=Ulaanbaatar WS_REGION=CENTRO \
+#                      docker compose -f docker-compose.lab2.yml -p ws4 up -d
+#                  (always below 0 °C in winter: WM_W raises a weather alert for it)
 #   Register it:   docker compose -p ws2 attach monitor   ("r", leave with Ctrl+P Ctrl+Q)
 #   Engine menu:   docker compose -p ws2 attach engine   (w, s, f, k)
 #   Crash test:    docker compose -p ws2 restart engine  (it resumes a running irrigation)
